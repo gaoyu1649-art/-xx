@@ -1,0 +1,27 @@
+//
+// Created by Lenovo on 2026/11/1.
+//
+#ifndef C_CAN_0_PID_H
+#define C_CAN_0_PID_H
+
+#define kp 0.7f
+#define ki 0.3f
+#define kd 0.1f
+
+typedef struct {
+    float Kp, Ki, Kd;
+    float integral;
+    float prev_error;
+    float derivative;
+    float out_max;
+} PID_t;
+
+extern volatile PID_t pid_l1, pid_l2, pid_r1, pid_r2;
+extern volatile float target_rpm[4];
+
+void PID_Init(PID_t *pid, uint8_t max);
+float PID_Calc(PID_t *pid, float target_rpm, float actual_rpm);
+void Control_Loop(float target_position);
+void PID_reset(PID_t *pid);
+
+#endif //C_CAN_0_PID_H

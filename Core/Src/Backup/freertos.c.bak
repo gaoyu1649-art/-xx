@@ -1,0 +1,357 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * File Name          : freertos.c
+  * Description        : Code for freertos applications
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Includes ------------------------------------------------------------------*/
+#include "cmsis_os.h"
+#include "adc.h"
+#include "bsp_encoder.h"
+#include "bsp_motor.h"
+#include "task.h"
+#include "main.h"
+#include "comp_chassis.h"
+#include "comp_grayscale.h"
+#include "comp_imu.h"
+#include "comp_PID.h"
+#include "comp_state.h"
+#include "dma.h"
+#include "gpio.h"
+#include "spi.h"
+#include "tim.h"
+#include "usart.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+/* USER CODE BEGIN Variables */
+
+/* USER CODE END Variables */
+/* Definitions for Motor */
+osThreadId_t MotorHandle;
+const osThreadAttr_t Motor_attributes = {
+  .name = "Motor",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityRealtime7,
+};
+/* Definitions for Gray_State */
+osThreadId_t Gray_StateHandle;
+const osThreadAttr_t Gray_State_attributes = {
+  .name = "Gray_State",
+  .stack_size = 128 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for USART_RX */
+osThreadId_t USART_RXHandle;
+const osThreadAttr_t USART_RX_attributes = {
+  .name = "USART_RX",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityHigh7,
+};
+/* Definitions for Servo */
+osThreadId_t ServoHandle;
+const osThreadAttr_t Servo_attributes = {
+  .name = "Servo",
+  .stack_size = 128 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for IMU */
+osThreadId_t IMUHandle;
+const osThreadAttr_t IMU_attributes = {
+  .name = "IMU",
+  .stack_size = 128 * 4,
+  .priority = (osPriority_t) osPriorityLow,
+};
+/* Definitions for PID */
+osThreadId_t PIDHandle;
+const osThreadAttr_t PID_attributes = {
+  .name = "PID",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityRealtime7,
+};
+
+/* Private function prototypes -----------------------------------------------*/
+/* USER CODE BEGIN FunctionPrototypes */
+
+/* USER CODE END FunctionPrototypes */
+
+void Control_loop(void *argument);
+void GrayState_Detect(void *argument);
+void Receive_data(void *argument);
+void Servo_Control(void *argument);
+void IMU_read(void *argument);
+void PID_control(void *argument);
+
+void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
+
+/**
+  * @brief  FreeRTOS initialization
+  * @param  None
+  * @retval None
+  */
+void MX_FREERTOS_Init(void) {
+  /* USER CODE BEGIN Init */
+  Motor_Init();
+  Encoder_Init();
+  Comp_Gray_Init();
+  PID_Init(&pid_l1, 100.0f);
+  PID_Init(&pid_l2, 100.0f);
+  PID_Init(&pid_r1, 100.0f);
+  PID_Init(&pid_r2, 100.0f);
+  HAL_TIM_Base_Start(&htim1);
+  HAL_TIM_Base_Start(&htim2);
+  HAL_TIM_Base_Start(&htim3);
+  HAL_TIM_Base_Start(&htim5);
+  HAL_TIM_Base_Start(&htim8);
+  /* USER CODE END Init */
+
+  /* USER CODE BEGIN RTOS_MUTEX */
+  /* add mutexes, ... */
+  /* USER CODE END RTOS_MUTEX */
+
+  /* USER CODE BEGIN RTOS_SEMAPHORES */
+  /* add semaphores, ... */
+  /* USER CODE END RTOS_SEMAPHORES */
+
+  /* USER CODE BEGIN RTOS_TIMERS */
+  /* start timers, add new ones, ... */
+  /* USER CODE END RTOS_TIMERS */
+
+  /* USER CODE BEGIN RTOS_QUEUES */
+  /* add queues, ... */
+  /* USER CODE END RTOS_QUEUES */
+
+  /* Create the thread(s) */
+  /* creation of Motor */
+  MotorHandle = osThreadNew(Control_loop, NULL, &Motor_attributes);
+
+  /* creation of Gray_State */
+  Gray_StateHandle = osThreadNew(GrayState_Detect, NULL, &Gray_State_attributes);
+
+  /* creation of USART_RX */
+  USART_RXHandle = osThreadNew(Receive_data, NULL, &USART_RX_attributes);
+
+  /* creation of Servo */
+  ServoHandle = osThreadNew(Servo_Control, NULL, &Servo_attributes);
+
+  /* creation of IMU */
+  IMUHandle = osThreadNew(IMU_read, NULL, &IMU_attributes);
+
+  /* creation of PID */
+  PIDHandle = osThreadNew(PID_control, NULL, &PID_attributes);
+
+  /* USER CODE BEGIN RTOS_THREADS */
+  /* add threads, ... */
+  /* USER CODE END RTOS_THREADS */
+
+  /* USER CODE BEGIN RTOS_EVENTS */
+  /* add events, ... */
+  /* USER CODE END RTOS_EVENTS */
+
+}
+
+/* USER CODE BEGIN Header_Control_loop */
+/**
+  * @brief  Function implementing the Motor thread.
+  * @param  argument: Not used
+  * @retval None
+  */
+/* USER CODE END Header_Control_loop */
+void Control_loop(void *argument)
+{
+  /* USER CODE BEGIN Control_loop */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END Control_loop */
+}
+
+/* USER CODE BEGIN Header_GrayState_Detect */
+/**
+* @brief Function implementing the Gray_State thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_GrayState_Detect */
+void GrayState_Detect(void *argument)
+{
+  /* USER CODE BEGIN GrayState_Detect */
+  volatile float vx = 0.0f;
+  volatile float omega = 0;
+    /* Infinite loop */
+  for(;;)
+  {
+    Comp_Gray_Judge();
+    if (state == Normal) {
+      vx = 0.1f;
+      omega = Comp_Gray_Omega();
+    }else if (state == Stop) {
+      vx = 0.1f;
+      for (int i = 0; i < 500; i++) {
+      }
+      Comp_Gray_Judge();
+      if (state == Normal) {
+        vx = 0.1f;
+        omega = Comp_Gray_Omega();
+      }else if (state == Stop) {
+        vx = 0; // 脱线，停车
+        omega = 0;
+        PID_reset(&pid_l1);
+        PID_reset(&pid_l2);
+        PID_reset(&pid_r1);
+        PID_reset(&pid_r2);
+      }
+
+    }
+    // else if (state == Right_Circle) {
+    //
+    // }else if (state == Left_Circle) {
+    //
+    // }
+    // 4. 麦轮逆解算：输出目标轮速 RPM
+    Chassis_decode(vx, 0, omega, target_rpm);
+    // 5. 10ms 周期
+    osDelay(10);
+  }
+  /* USER CODE END GrayState_Detect */
+}
+
+/* USER CODE BEGIN Header_Receive_data */
+/**
+* @brief Function implementing the USART_RX thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_Receive_data */
+void Receive_data(void *argument)
+{
+  /* USER CODE BEGIN Receive_data */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END Receive_data */
+}
+
+/* USER CODE BEGIN Header_Servo_Control */
+/**
+* @brief Function implementing the Servo thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_Servo_Control */
+void Servo_Control(void *argument)
+{
+  /* USER CODE BEGIN Servo_Control */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END Servo_Control */
+}
+
+/* USER CODE BEGIN Header_IMU_read */
+/**
+* @brief Function implementing the IMU thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_IMU_read */
+void IMU_read(void *argument)
+{
+  /* USER CODE BEGIN IMU_read */
+  Comp_IMU_Calibrate();
+  /* Infinite loop */
+  for(;;)
+  {
+    Comp_Gray_Judge();
+    if (state == Middle) {
+      yaw_angle = 0.0f;
+    }
+    Comp_IMU_Update();
+    osDelay(10);
+  }
+  /* USER CODE END IMU_read */
+}
+
+/* USER CODE BEGIN Header_PID_control */
+/**
+* @brief Function implementing the PID thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_PID_control */
+void PID_control(void *argument)
+{
+  /* USER CODE BEGIN PID_control */
+  /* Infinite loop */
+  for(;;)
+  {
+    Comp_Gray_Judge();
+    if (state == Stop) {
+      if (yaw_angle > 360.0f && state != Right_Circle && state != Left_Circle) Motor_reset();
+    } else {
+      // 1. 获取当前实际速度
+      float rpm_l1 = Encoder_GetSpeed(MOTOR_L1);
+      float rpm_l2 = Encoder_GetSpeed(MOTOR_L2);
+      float rpm_r1 = Encoder_GetSpeed(MOTOR_R1);
+      float rpm_r2 = Encoder_GetSpeed(MOTOR_R2);
+
+      // 2. 计算 PID 输出
+      float out_l1 = PID_Calc(&pid_l1, target_rpm[0], rpm_l1);
+      float out_l2 = PID_Calc(&pid_l2, target_rpm[1], rpm_l2);
+      float out_r1 = PID_Calc(&pid_r1, target_rpm[2], rpm_r1);
+      float out_r2 = PID_Calc(&pid_r2, target_rpm[3], rpm_r2);
+
+      // 3. 输出给电机
+      Motor_SetSpeed(MOTOR_L1, out_l1);
+      Motor_SetSpeed(MOTOR_L2, out_l2);
+      Motor_SetSpeed(MOTOR_R1, out_r1);
+      Motor_SetSpeed(MOTOR_R2, out_r2);
+    }
+    osDelay(10);
+  }
+  /* USER CODE END PID_control */
+}
+
+/* Private application code --------------------------------------------------*/
+/* USER CODE BEGIN Application */
+
+/* USER CODE END Application */
+

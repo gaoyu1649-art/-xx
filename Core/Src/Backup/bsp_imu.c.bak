@@ -1,0 +1,36 @@
+#include "bsp_imu.h"
+#include "spi.h"
+
+void IMU_ReadGyro(int16_t *gx, int16_t *gy, int16_t *gz)
+{
+    uint8_t tx_buf[7] = {0x02 | 0x80, 0, 0, 0, 0, 0, 0}; // 假设0x02是GYRO_X_LSB寄存器，带读位
+    uint8_t rx_buf[7];
+
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_RESET); // 片选陀螺仪
+    HAL_SPI_TransmitReceive(&hspi1, tx_buf, rx_buf, 7, 100);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, GPIO_PIN_SET);
+
+    // 拼装数据 (低字节在前)
+    *gx = (int16_t)((rx_buf[2] << 8) | rx_buf[1]);
+    *gy = (int16_t)((rx_buf[4] << 8) | rx_buf[3]);
+    *gz = (int16_t)((rx_buf[6] << 8) | rx_buf[5]);
+}
+
+void IMU_ReadAccel(int16_t *ax, int16_t *ay, int16_t *az)
+{
+    uint8_t tx_buf[8] = {0x12 | 0x80, 0, 0, 0, 0, 0, 0, 0}; // 假设0x12是ACC_X_LSB
+    uint8_t rx_buf[8];
+
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_RESET); // 片选加速度计
+    HAL_SPI_TransmitReceive(&hspi1, tx_buf, rx_buf, 8, 100);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, GPIO_PIN_SET);
+
+    // 注意：rx_buf[1] 是 Dummy Byte，数据从 rx_buf[2] 开始！
+    *ax = (int16_t)((rx_buf[3] << 8) | rx_buf[2]);
+    *ay = (int16_t)((rx_buf[5] << 8) | rx_buf[4]);
+    *az = (int16_t)((rx_buf[7] << 8) | rx_buf[6]);
+}
+
+//
+// Created by Lenovo on 2026/11/18.
+//

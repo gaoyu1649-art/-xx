@@ -1,0 +1,21 @@
+//
+// Created by Lenovo on 2026/11/18.
+//
+
+#ifndef CARROTCUP_COMP_STATE_H
+#define CARROTCUP_COMP_STATE_H
+
+typedef enum {
+    Right_Circle,
+    Left_Circle,
+    Left,
+    Right,
+    Middle,
+    Stop,
+    Normal,
+    Remote_Control
+} Systemstate_t;
+
+extern volatile Systemstate_t state;
+
+#endif //CARROTCUP_COMP_STATE_H
