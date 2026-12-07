@@ -60,8 +60,8 @@ extern void xPortSysTickHandler(void);
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
-extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart5;
+extern void Servo_USART2_IRQHandler(void);
 extern DMA_HandleTypeDef hdma_adc1;
 extern TIM_HandleTypeDef htim4;
 
@@ -196,7 +196,7 @@ void SysTick_Handler(void)
 
 void USART2_IRQHandler(void)
 {
-  HAL_UART_IRQHandler(&huart2);
+  Servo_USART2_IRQHandler();
 }
 
 /* 遥控接收：UART5（U10 LoRa 座，PC12/PD2）*/

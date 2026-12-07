@@ -13,7 +13,6 @@ void Chassis_decode(float vx, float vy, float omega, float *wheel_rpm)
 {
     // 叠加系数 K
     float w = (L_X + L_Y) * omega;
-
     float v_l1 = vx + vy + w; // 右前
     float v_l2 = vx - vy - w; // 左前
     float v_r1 = vx - vy + w; // 右后

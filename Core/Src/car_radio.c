@@ -3,92 +3,141 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
-enum { RX_SIZE = 128 };
+#define HC_CD 128
+
 typedef struct {
-    uint32_t tick;
-    uint8_t byte;
-} Sample;
+    uint32_t sj;
+    uint8_t z;
+} Sj;
 
-static Sample ring[RX_SIZE];
-static volatile unsigned head, tail;
-static volatile bool gap;
-static uint8_t rx_byte;
-static RcRx parser;
-/* 上电默认进入【遥控行驶】模式（CAR_DRIVE）。
-   CarMode 枚举里 CAR_AUTO = 0，所以不初始化的话零初值会让车一上电就循迹。
-   注意：Control_Speed() 还要求 connected 为真（收到过遥控帧）才输出，
-   所以没开遥控器时车不会动，是安全的。 */
-CarControl radio_control = { .mode = CAR_DRIVE };
-volatile uint32_t radio_frames, radio_errors;
+static Sj hc[HC_CD];
+static volatile unsigned xr,dc;
+static volatile bool dl;
+static uint8_t js_z;
+static RcRx jx;
+static uint32_t qt_sj;
 
-static void arm_rx(void)
+CarControl radio_control;
+volatile uint32_t radio_frames;
+volatile uint32_t radio_errors;
+
+static void ks_js(void)
 {
-    if (huart5.RxState == HAL_UART_STATE_READY) (void)HAL_UART_Receive_IT(&huart5, &rx_byte, 1);
+    if(huart2.RxState==HAL_UART_STATE_READY)
+    {
+        if(HAL_UART_Receive_IT(&huart2,&js_z,1)!=HAL_OK)
+        {
+            dl=true;
+            radio_errors++;
+        }
+    }
 }
 
 void Radio_Start(void)
 {
-    arm_rx();
+    taskENTER_CRITICAL();
+    ks_js();
+    taskEXIT_CRITICAL();
 }
 
-void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *ck)
 {
-    if (uart != &huart5) return;
-    unsigned next = (head + 1u) % RX_SIZE;
-    if (next == tail || uart->ErrorCode != HAL_UART_ERROR_NONE) {
-        gap = true;
+    unsigned xy;
+    if(ck!=&huart2) return;
+
+    xy=xr+1;
+    if(xy>=HC_CD) xy=0;
+
+    if(xy==dc || ck->ErrorCode!=HAL_UART_ERROR_NONE)
+    {
+        dl=true;
         radio_errors++;
-    } else {
-        ring[head] = (Sample){HAL_GetTick(), rx_byte};
-        __DMB();
-        head = next;
     }
-    arm_rx();
+    else
+    {
+        hc[xr].sj=HAL_GetTick();
+        hc[xr].z=js_z;
+        __DMB();
+        xr=xy;
+    }
+    ks_js();
 }
 
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *ck)
 {
-    if (uart != &huart5) return;
-    gap = true;
+    if(ck!=&huart2) return;
+    dl=true;
     radio_errors++;
-    arm_rx();
+    ks_js();
+}
+
+
+CarControl Radio_Read(void)
+{
+    CarControl a;
+    taskENTER_CRITICAL();
+    a=radio_control;
+    taskEXIT_CRITICAL();
+    Control_CheckLink(&a,HAL_GetTick());
+    return a;
 }
 
 void Radio_Poll(void)
 {
-    for (unsigned n = 0; n < RX_SIZE; n++) {
+    int i=0;
+    while(i<HC_CD)
+    {
+        uint8_t z;
+        uint32_t sj;
+
         taskENTER_CRITICAL();
-        if (gap) {
-            tail = head;
-            parser.used = 0;
-            gap = false;
+        if(dl==true)
+        {
+            dc=xr;
+            jx.used=0;
+            dl=false;
         }
-        if (head == tail) {
-            arm_rx();
+        if(xr==dc)
+        {
+            ks_js();
             taskEXIT_CRITICAL();
             break;
         }
-        Sample sample = ring[tail];
-        tail = (tail + 1u) % RX_SIZE;
+        z=hc[dc].z;
+        sj=hc[dc].sj;
+        dc++;
+        if(dc>=HC_CD) dc=0;
         taskEXIT_CRITICAL();
 
-        if (RcRx_Push(&parser, sample.byte, sample.tick) && HAL_GetTick() - sample.tick < 1000u) {
-            taskENTER_CRITICAL();
-            Control_Accept(&radio_control, &parser.latest, sample.tick);
-            radio_frames++;
-            taskEXIT_CRITICAL();
+        //超时数据不要了
+        if(HAL_GetTick()-sj>=RC_DIAOXIAN_MS)
+        {
+            jx.used=0;
+            i++;
+            continue;
         }
-    }
-    taskENTER_CRITICAL();
-    Control_CheckLink(&radio_control, HAL_GetTick());
-    taskEXIT_CRITICAL();
-}
+        if(jx.used>0)
+        {
+            if(sj-qt_sj>=RC_DIAOXIAN_MS)
+                jx.used=0;
+        }
+        if(jx.used==0)
+            qt_sj=sj;
 
-CarControl Radio_Read(void)
-{
+        if(RcRx_Push(&jx,z,sj)==true)
+        {
+            if(HAL_GetTick()-sj<RC_DIAOXIAN_MS)
+            {
+                taskENTER_CRITICAL();
+                Control_Accept(&radio_control,&jx.latest,sj);
+                radio_frames++;
+                taskEXIT_CRITICAL();
+            }
+        }
+        i++;
+    }
+
     taskENTER_CRITICAL();
-    CarControl copy = radio_control;
+    Control_CheckLink(&radio_control,HAL_GetTick());
     taskEXIT_CRITICAL();
-    Control_CheckLink(&copy, HAL_GetTick());
-    return copy;
 }

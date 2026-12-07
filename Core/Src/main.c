@@ -26,6 +26,7 @@
 #include "usart.h"
 #include "gpio.h"
 #include "usart_user.h"
+#include "board.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -109,6 +110,7 @@ int main(void)
   MX_TIM5_Init();
   MX_TIM8_Init();
   /* USER CODE BEGIN 2 */
+  __HAL_AFIO_REMAP_SWJ_NOJTAG();
 
 
   /* USER CODE END 2 */
@@ -116,6 +118,7 @@ int main(void)
   /* Init scheduler */
   osKernelInitialize();  /* Call init function for freertos objects (in cmsis_os2.c) */
   MX_FREERTOS_Init();
+  Board_StartInputs();
 
   /* Start scheduler */
   osKernelStart();
@@ -195,12 +198,8 @@ void SystemClock_Config(void)
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   /* USER CODE BEGIN Callback 0 */
-
+  (void)htim;
   /* USER CODE END Callback 0 */
-  if (htim->Instance == TIM4)
-  {
-    HAL_IncTick();
-  }
   /* USER CODE BEGIN Callback 1 */
 
   /* USER CODE END Callback 1 */

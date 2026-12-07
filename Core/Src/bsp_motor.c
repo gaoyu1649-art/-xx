@@ -1,7 +1,6 @@
 //#include "bsp_motor.h"
 #include "bsp_motor.h"
 
-#include "comp_PID.h"
 #include "tim.h"
 
 /* ==================== 新板：双路 PWM 驱动（AT8236）====================
@@ -66,18 +65,23 @@ static void Motor_Out(uint8_t motor_id, float in1, float in2)           // 电�
     }
 }
 
+bool Motor_StartPwm(void)
+{
+    const uint32_t ch[] = {TIM_CHANNEL_1, TIM_CHANNEL_2, TIM_CHANNEL_3, TIM_CHANNEL_4};
+    for (unsigned i = 0; i < 4; i++) {
+        Motor_PwmWrite(&htim2, ch[i], 0);
+        Motor_PwmWrite(&htim8, ch[i], 0);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        if (HAL_TIM_PWM_Start(&htim2, ch[i]) != HAL_OK ||
+            HAL_TIM_PWM_Start(&htim8, ch[i]) != HAL_OK) return false;
+    }
+    return true;
+}
+
 void Motor_Init(void)         // 初始化
 {
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);
-
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_3);
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_4);
-
+    if (!Motor_StartPwm()) return;
     Motor_SetSpeed(MOTOR_L1, 0);
     Motor_SetSpeed(MOTOR_L2, 0);
     Motor_SetSpeed(MOTOR_R1, 0);
@@ -91,8 +95,11 @@ void Motor_Brake(void)
     Motor_Out(MOTOR_R1, 100.0f, 100.0f);
     Motor_Out(MOTOR_R2, 100.0f, 100.0f);
 
-    PID_reset(&pid_l1); PID_reset(&pid_l2);
-    PID_reset(&pid_r1); PID_reset(&pid_r2);
+}
+
+void Motor_WritePwm(uint8_t motor_id, int duty)
+{
+    Motor_Out(motor_id, duty > 0 ? duty : 0, duty < 0 ? -duty : 0);
 }
 
 void Motor_SetSpeed(uint8_t motor_id, float speed)

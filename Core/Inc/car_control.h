@@ -2,6 +2,7 @@
 #define CAR_CONTROL_H
 
 #include "rc_rx.h"
+#define RC_DIAOXIAN_MS 350u
 
 typedef enum { CAR_AUTO, CAR_STOP, CAR_DRIVE, CAR_ARM } CarMode;
 
@@ -16,6 +17,5 @@ typedef struct {
 
 void Control_Accept(CarControl *car, const RcStick *stick, uint32_t now);
 void Control_CheckLink(CarControl *car, uint32_t now);
-void Control_Speed(const CarControl *car, float *vx, float *vy, float *omega);
 
 #endif

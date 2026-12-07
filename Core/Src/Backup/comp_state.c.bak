@@ -1,5 +1,0 @@
-#include "comp_state.h"
-
-volatile Systemstate_t state;
-// Created by Lenovo on 2026/11/18.
-//

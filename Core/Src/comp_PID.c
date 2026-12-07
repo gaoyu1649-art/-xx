@@ -1,41 +1,55 @@
 #include "comp_PID.h"
 
-PID_t pid_l1, pid_l2, pid_r1, pid_r2;
-float target_rpm[4] = {0, 0, 0, 0};
+//这几个参数别随便改，调了好久
+static const float kp=0.22f;
+static const float ki=0.45f;
+static const float kp_hy_q=0.52f;
+static const float ki_hy_q=0.85f;
+static const float ki_hy=0.85f;
 
-void PID_Init(PID_t *pid) {
-    pid->Kp = kp;
-    pid->Ki = ki;
-    pid->Kd = kd;
-    pid->integral = 0.0f;
-    pid->derivative = 0.0f;
-    pid->prev_error = 0.0f;
-    pid->out_max = max;
+int pid_bu(float *jf, int wc, uint32_t dt, int xx, int sx, bool fk, bool hy)
+{
+    float p,bc,jf_x,k;
+
+    if(hy==true && wc>0)
+        p=kp_hy_q*wc;
+    else
+        p=kp*wc;
+
+    bc=p+*jf;
+
+    if(hy==true) jf_x=-30.0f;
+    else jf_x=-10.0f;
+    if(jf_x<(float)xx) jf_x=(float)xx;
+
+    k=ki;
+    if(hy==true)
+    {
+        if(wc<0) k=ki_hy;
+        else k=ki_hy_q;
+    }
+
+    if(fk==true)
+    {
+        if((wc>0 && bc<(float)sx) || (wc<0 && bc>(float)xx))
+        {
+            *jf = *jf + k*wc*dt/1000.0f;
+            if(*jf>25.0f) *jf=25.0f;
+        }
+    }
+    else
+    {
+        if(hy==true && wc>0 && *jf<0.0f)
+        {
+            *jf = *jf + k*wc*dt/1000.0f;
+            if(*jf>0.0f) *jf=0.0f;
+        }
+    }
+
+    if(*jf<jf_x) *jf=jf_x;
+
+    bc=p+*jf;
+    if(bc>(float)sx) bc=(float)sx;
+    if(bc<(float)xx) bc=(float)xx;
+    return (int)bc;
 }
-
-float PID_Calc(PID_t *pid, float target_rpm, float actual_rpm) {
-    float error = target_rpm - actual_rpm;
-    pid->integral += error;
-    if (pid->integral > 1000.0f) pid->integral = 1000.0f;
-    if (pid->integral < -1000.0f) pid->integral = -1000.0f;
-
-    pid->derivative =  error - pid->prev_error;
-
-    float output = pid->Kp * error + pid->Ki * pid->integral + pid->Kd * (error - pid->prev_error);
-    pid->prev_error = error;
-
-    // 输出限幅
-    if (output > pid->out_max) output = pid->out_max;
-    if (output < -pid->out_max) output = -pid->out_max;
-
-    return output;
-}
-
-void PID_reset(PID_t *pid) {
-    pid->integral = 0.0f;
-    pid->prev_error = 0.0f;
-    pid->derivative = 0.0f;
-}
-
-// Created by Lenovo on 2026/11/1.
-//

@@ -1,4 +1,4 @@
-//#include "bsp_encoder.h"
+#include "bsp_encoder.h"
 #include "tim.h"
 
 /* ---------------- 编码器方向符号（+1 = 读数与物理转向一致，-1 = 反了）----------------
@@ -13,6 +13,21 @@
    验证方法：把表全填 +1，四轮给同一目标，看哪一颗明显更快/更疯，
               或者手转单轮看读数正负。 */
 static const int8_t k_enc_sign[5] = { 0, +1, -1, -1, -1 };
+static TIM_HandleTypeDef *const enc[] = {&htim1, &htim3, &htim5, &htim4};
+
+bool Encoder_StartCounters(void)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        if (HAL_TIM_Encoder_Start(enc[i], TIM_CHANNEL_ALL) != HAL_OK) return false;
+    }
+    return true;
+}
+
+uint16_t Encoder_ReadCount(uint8_t motor_id)
+{
+    if (motor_id < 1 || motor_id > 4) return 0;
+    return (uint16_t)__HAL_TIM_GET_COUNTER(enc[motor_id-1]);
+}
 
 void Encoder_Init(void)
 {
@@ -38,15 +53,9 @@ void Encoder_Init(void)
  */
 float Encoder_GetSpeed(uint8_t motor_id)
 {
-    int16_t cnt = 0;
-
-    switch(motor_id) {
-        case 1: cnt = (int16_t)__HAL_TIM_GET_COUNTER(&htim1); __HAL_TIM_SET_COUNTER(&htim1, 0); break;
-        case 2: cnt = (int16_t)__HAL_TIM_GET_COUNTER(&htim3); __HAL_TIM_SET_COUNTER(&htim3, 0); break;
-        case 3: cnt = (int16_t)__HAL_TIM_GET_COUNTER(&htim5); __HAL_TIM_SET_COUNTER(&htim5, 0); break;
-        case 4: cnt = (int16_t)__HAL_TIM_GET_COUNTER(&htim4); __HAL_TIM_SET_COUNTER(&htim4, 0); break;
-        default: break;
-    }
+    if (motor_id < 1 || motor_id > 4) return 0;
+    int16_t cnt = (int16_t)Encoder_ReadCount(motor_id);
+    __HAL_TIM_SET_COUNTER(enc[motor_id-1], 0);
 
     /* 最后乘方向符号：让"正指令 → 物理向前 → 读数为正"三者一致 */
     return (float)cnt * (60.0f / (ENC_CPR * ENC_SAMPLE_S)) * (float)k_enc_sign[motor_id];

@@ -16,8 +16,11 @@ cmake-build-*/
 .vscode/
 *.ioc.bak
 
-# ---- 调试/输出 ----
+# ---- 调试/日志/缓存 ----
 .out/
+tools/logs/
+__pycache__/
+*.pyc
 *.log
 *.svd
 
