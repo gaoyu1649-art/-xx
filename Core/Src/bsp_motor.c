@@ -32,7 +32,8 @@
 #define MIN_DUTY          10.0f
 #define MAG_DEAD          7.0f      // 速度死区
 
-static const int8_t k_dir_sign[5] = { 0, -1, +1, -1, +1 };
+// 索引 = motor_id：1 = 右后  2 = 右前  3 = 左后  4 = 左前
+static const int8_t k_dir_sign[5] = { 0, +1, +1, -1, -1 };
 
 static void Motor_PwmWrite(TIM_HandleTypeDef *htim, uint32_t ch, float duty)    // 底层：给某一路通道写占空比
 {
