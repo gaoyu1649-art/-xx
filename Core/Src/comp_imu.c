@@ -18,7 +18,7 @@ volatile int16_t imu_gy_raw  = 0;
 volatile float   imu_gz_real = 0.0f;
 volatile float   imu_lsb_dps = 16.384f;   /* 当前生效的换算系数 LSB/(°/s) */
 
-/* 零偏校准完成的标志。*/
+// 零偏校准完成标志
 volatile uint8_t imu_ready = 0;
 
 /* bsp_imu.c 里回读到的陀螺量程寄存器（0x0F）*/
@@ -41,7 +41,7 @@ static float gyro_lsb_per_dps(void)
     }
 }
 
-// 上电静止时调用，校准零漂（三个轴都要）
+// 校准零漂
 void IMU_Calibrate(void)
 {
     float sx = 0.0f, sy = 0.0f, sz = 0.0f;
@@ -57,7 +57,7 @@ void IMU_Calibrate(void)
     gyro_y_offset = sy / 200.0f;
     gyro_z_offset = sz / 200.0f;
 
-    imu_ready = 1;      /* 校准完成才允许电机转 */
+    imu_ready = 1;
 }
 
 // 必须在 5ms 周期任务中调用（IMU_read 的 osDelay）
@@ -79,9 +79,9 @@ void IMU_Update(void)
 
     imu_gz_real = real_gz;
 
-    /* 死区 0.3 dps（交接包实测值）：压掉静止噪声，但慢转也能计进去 */
+    // 死区
     if (fabsf(real_gz) > 0.3f) {
-        yaw_angle += real_gz * 0.005f;     /* ⚠️ 必须和任务周期一致：5ms */
+        yaw_angle += real_gz * 0.005f;     // 必须和任务周期一致
     }
 }//
 // Created by Lenovo on 2026/11/18.

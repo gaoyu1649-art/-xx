@@ -57,6 +57,16 @@
 #define FIND_CONFIRM      4       // 搜索确认防抖
 #define SPEED_SCALE       1.0f    // 全向速度统一放大倍数：vx / vy / omega 一起按同比例缩放。
 #define FORK_COOL         400     // 触发后的冷却拍数
+
+/* ---- 环岛识别 ----
+   同一个方向累计旋转超过 RB_TURN_DEG 度 → 判定进了环岛。
+   在 GrayState_Detect 里取走标记并把 system 切成 Done（停车等指令）。
+   反向折半的作用：压掉直道上左右微摆攒出来的假转角。 */
+#define RB_TURN_DEG       400.0f   /* 同向累计转角阈值（度）*/
+#define RB_FLIP_TICKS      400u    /* 触发后 omega 反转持续拍数：400 × 5ms = 2s */
+#define RB_LPF             0.08f   /* 角速度低通系数：滤掉循迹左右摆动，只留弧线的同向分量 */
+#define RB_STILL_EPS       0.01f   /* 每拍转角小于这个值算"没在转"（约 2°/s）*/
+#define RB_STILL_TICKS     60u     /* 连续 60 拍（300ms）没在转 → 已离开弧线，解锁 */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -66,6 +76,21 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
+
+/* ---- 环岛识别状态（IMU_read 写，GrayState_Detect 读）---- */
+volatile uint8_t  roundabout   = 0;      /* 1 = 识别到环岛，等 GrayState_Detect 取走 */
+volatile uint16_t rb_count     = 0;      /* 累计识别到的环岛个数（调试）*/
+volatile float    rb_net_dbg   = 0.0f;   /* 当前同向累计转角（调试）*/
+static   float    rb_yaw_prev  = 0.0f;   /* 上一拍 yaw */
+static   float    rb_net       = 0.0f;   /* 同向累计转角（带符号）*/
+static   float    rb_rate      = 0.0f;   /* 低通后的角速度（°/拍）*/
+static   float    rb_yaw0      = 0.0f;   /* 武装点的 yaw，用来算真实转角 */
+volatile float    rb_trig_deg  = 0.0f;   /* 触发瞬间的真实转角（度）—— 调试用 */
+volatile float    rb_trig_net  = 0.0f;   /* 触发瞬间的 rb_net —— 和上面的差值就是"漏算" */
+volatile uint16_t rb_skip_cnt  = 0;      /* 因 on_line=0 被跳过的拍数 */
+static   uint8_t  rb_lock      = 0;      /* 1 = 已触发，等离开弧线才解锁（防同一环岛重复触发）*/
+static   uint16_t rb_still     = 0;      /* 连续"没在转"的拍数 */
+volatile uint8_t  rb_lock_dbg  = 0;      /* 调试：1 = 锁定中 */
 
 /* USER CODE END Variables */
 /* Definitions for Servo */
@@ -219,6 +244,7 @@ void GrayState_Detect(void *argument)
   float omega         = 0;
   int stop_cnt        = 2000;              // 停车限时，防止视觉模块失效
   int motion_cnt      = 200;               // 路口动作强制执行时间
+  static uint16_t rb_flip       = 0;        // 环岛反转剩余拍数，0 = 不反转
   static float last_omega      = 0.0f;
   static float search_dir      = 1.0f;
   static int8_t search_hint    = 0;        // 直角交给 search，+1=右 -1=左
@@ -387,7 +413,7 @@ void GrayState_Detect(void *argument)
           fork_cool = FORK_COOL;
         }else if (phase == phase2) {                 // 终点放置物块
           yaw_raw = yaw_angle;
-          system  = Stop;
+          system  = Done;
           if (fabsf(yaw_angle - yaw_raw) > 170.0f) {
             white_cnt = 0;
             omega = 0.0f;
@@ -459,6 +485,25 @@ void GrayState_Detect(void *argument)
     if (system == Stop) {
       stop_cnt--;
     }
+    /* ==================== 环岛：触发后 omega 反转 N 秒 ====================
+       IMU_read 里同向转满 RB_TURN_DEG(350°) 后置 roundabout = 1，
+       这里取走标记并启动反转计时：接下来 RB_FLIP_TICKS 拍把 omega 取负，
+       计时走完自动恢复（标记在取走时就清了）。
+
+       ⚠️ 只在正常循迹（Normal / Middle）时翻转。
+          search 期间（全白找线）不能翻，否则会朝反方向兜圈越转越偏。 */
+    if (roundabout) {
+      roundabout = 0;                     /* 取走标记，同一个环岛只处理一次 */
+      rb_flip    = RB_FLIP_TICKS;         /* 启动 N 秒反转 */
+    }
+    if (rb_flip) {
+      rb_flip--;
+      if (state == Normal || state == Middle) {
+        omega = 0;
+        vx    = 0.1f;
+        vy    = 0;
+      }
+    }
 
     float rpm[4];
     Chassis_decode(vx * SPEED_SCALE, vy * SPEED_SCALE, omega * SPEED_SCALE, rpm);
@@ -507,10 +552,71 @@ void IMU_read(void *argument)
   /* USER CODE BEGIN IMU_read */
   IMU_Init();               // 配置陀螺量程和加速度计量程
   IMU_Calibrate();
+  rb_yaw0 = yaw_angle;      /* 记武装点 yaw */
   /* Infinite loop */
   for(;;)
   {
     IMU_Update();           // 更新偏转角度
+
+    /* ==================== 环岛识别 ====================
+       同一个方向累计旋转超过 RB_TURN_DEG 度 → 判定进了环岛。
+       yaw_angle 是不折返的累加值（comp_imu.c 没做 ±180 归一），
+       所以这里直接算差分就行，不用处理回绕。
+
+       ⚠️ 反向折半：直道上车身左右微摆，每摆 ±5° 也能累积，
+          方向一翻就把累计值打半折，微摆攒不出假转角。 */
+    {
+      float d = yaw_angle - rb_yaw_prev;     /* 本拍转角（度）*/
+      rb_yaw_prev = yaw_angle;
+      rb_lock_dbg = rb_lock;
+
+      /* ★ 只有"看得到线"的时候才累计：
+         全白(0x00) = 正在 search 兜圈找线，那时的旋转不是车身走出来的；
+         全黑(0x1F) = 路口/黑块，也不算环岛弧。
+         不加这道门，search 转 2.4 秒就能攒出 350° 触发假环岛。 */
+      uint8_t on_line = (Gray != 0x00 && Gray != 0x1F);
+
+      if (rb_lock == 0u) {
+        if (on_line) {
+          /* ---- 武装中且在线：低通后累计 ---- */
+          /* ★ 低通滤掉循迹左右摆动，只留弧线的同向分量。
+             之前用"反向折半"，一正一负的抖动每次都把累计值打半折，永远涨不上去。 */
+          rb_rate += (d - rb_rate) * RB_LPF;
+          rb_net  += rb_rate;
+        } else {
+          /* 全白(search) / 全黑(路口) 期间的旋转不算，但要记下跳过了多少拍 */
+          if (rb_skip_cnt < 0xFFFFu) rb_skip_cnt++;
+        }
+        rb_net_dbg = rb_net;
+
+        if (fabsf(rb_net) >= RB_TURN_DEG) {
+          roundabout  = 1u;
+          rb_trig_deg = yaw_angle - rb_yaw0;   /* 触发瞬间的真实转角 */
+          rb_trig_net = rb_net;                /* 触发瞬间的累计值 */
+          rb_count++;
+          rb_net   = 0.0f;
+          rb_lock  = 1u;          /* ★ 锁住：同一个环岛不会再触发 */
+          rb_still = 0;
+        }
+      } else {
+        /* ---- 已触发：等车真的不转了（离开弧线）才解锁 ---- */
+        rb_net_dbg = 0.0f;
+        if (fabsf(d) < RB_STILL_EPS) {
+          if (rb_still < RB_STILL_TICKS) rb_still++;
+        } else {
+          rb_still = 0;
+        }
+
+        if (rb_still >= RB_STILL_TICKS) {
+          rb_lock     = 0u;          /* 重新武装，可以检测下一个环岛 */
+          rb_yaw0     = yaw_angle;   /* 记武装点，用于下次算真实转角 */
+          rb_skip_cnt = 0;
+          rb_still    = 0;
+          rb_net      = 0.0f;
+          rb_rate     = 0.0f;
+        }
+      }
+    }
     osDelay(5);
   }
   /* USER CODE END IMU_read */

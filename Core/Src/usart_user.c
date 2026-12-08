@@ -91,7 +91,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
                 vision_confirm = 1;
                 break;
             case 'e':
-                system = Stop;
+                system = Done;
                 motion = none;
                 phase  = phase2;
                 break;
