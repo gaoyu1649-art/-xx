@@ -26,7 +26,8 @@ typedef enum {
 
 typedef enum {
     Active,
-    Stop
+    Stop,
+    Done,
 }System_t;
 
 extern volatile gray_t state;

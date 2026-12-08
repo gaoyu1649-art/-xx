@@ -4,12 +4,12 @@
 #include <math.h>
 #include "comp_state.h"
 
-#define GRAY_KP      0.9f
-#define GRAY_KD      0.1f
+#define GRAY_KP      1.0f
+#define GRAY_KD      0.2f
 #define GRAY_KI      0.5f
 #define CONFIRM      2        // 灰度状态防抖时间
 #define BIAS_KI      0.020f   // 每拍积分增量
-#define BIAS_DECAY   0.980f   // 每拍衰减
+#define BIAS_DECAY   0.680f   // 每拍衰减
 #define BIAS_MAX     1.500f   // 权重限幅
 #define BIAS_DEAD    0.150f   // 死区限制
 

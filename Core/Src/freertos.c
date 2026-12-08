@@ -253,11 +253,11 @@ void GrayState_Detect(void *argument)
     }
     prev_mode = car.mode;
 
-    if (system == Stop || !imu_ready) {
+    if (system == Done || !imu_ready) {
       vx = vy = omega = 0.0f;
     } else if (car.mode != CAR_AUTO) {
       Control_Speed(&car, &vx, &vy, &omega);
-    } else if (system == Active){
+    } else {
 
       State_Judge();
 
@@ -283,7 +283,25 @@ void GrayState_Detect(void *argument)
 
       if (state == Normal) {
         white_cnt = 0;
+        stop_cnt = 1000;
         omega = Gray_Omega();
+        /* ---- 这 11 种图样统一保持上一拍转向，不采用本帧的加权结果 ----
+
+           【对称组】本帧没有任何方向信息：
+             10001 (0x11)
+             01010 (0x0A)
+             11011 (0x1B)
+             01110 (0x0E)
+             10101 (0x15)
+           【支路组】加权平均不可靠
+             10010 (0x12)  10110 (0x16)  10111 (0x17)
+             01001 (0x09)  01101 (0x0D)  11101 (0x1D)    */
+        if (Gray == 0x11 || Gray == 0x0A || Gray == 0x1B ||
+            Gray == 0x0E || Gray == 0x15 ||
+            Gray == 0x12 || Gray == 0x16 || Gray == 0x17 ||
+            Gray == 0x09 || Gray == 0x0D || Gray == 0x1D) {
+            omega = last_omega;
+        }
         vx = 0.1f;
         vy = omega * K_Y;
         if (Gray != 0x00) {
@@ -343,16 +361,15 @@ void GrayState_Detect(void *argument)
         }
       } else if (state == All_Black) {
         // 五路全黑，不同阶段执行不同动作
-        if (phase == phase0) {                        //停车识别路线
-          if (!vision_confirm) {
-            yaw_raw = yaw_angle;
-            system  = Stop;
-            white_cnt = 0;
-            omega = 0.0f;
-            vx = 0.0f;
-            vy = 0.0f;
-            Motor_Brake();
-          }else if (stop_cnt <= 0) {                 //超时还未收到指令直接走
+        if (phase == phase0) {    //停车识别路线
+          system = Stop;
+          yaw_raw = yaw_angle;
+          white_cnt = 0;
+          omega = 0.0f;
+          vx = 0.0f;
+          vy = 0.0f;
+          Motor_Brake();
+          if (stop_cnt <= 0) {                 //超时还未收到指令直接走
             system = Active;
             motion = none;
             phase = phase1;
@@ -439,7 +456,7 @@ void GrayState_Detect(void *argument)
       motion_cnt=200;
       motion = none;
     }
-    if (!vision_confirm && stop_cnt >= 0) {
+    if (system == Stop) {
       stop_cnt--;
     }
 
