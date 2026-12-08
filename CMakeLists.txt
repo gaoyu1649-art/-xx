@@ -19,7 +19,6 @@ add_executable(CarrotCup
     Core/Src/dp.c
     Core/Src/pz.c
     Core/Src/pid.c
-    Core/Src/xj.c
     Core/Src/jl.c
     Core/Src/car_radio.c
     Core/Src/rc_rx.c
@@ -36,11 +35,8 @@ add_executable(CarrotCup
     Core/Src/board.c
 )
 
-# 保留原遥控业务，用新板 UART5。灰度和麦轮由 board.c 转接。
+# 保留原遥控业务，用新板 UART5。
 set_property(SOURCE Core/Src/car_radio.c APPEND PROPERTY COMPILE_DEFINITIONS huart2=huart5)
-set_property(SOURCE Core/Src/bsp_grayscale.c APPEND PROPERTY COMPILE_DEFINITIONS Gray_GetState=Board_Gray_GetState)
-set_property(SOURCE Core/Src/comp_chassis.c APPEND PROPERTY COMPILE_DEFINITIONS Chassis_decode=Board_Chassis_decode)
-set_property(SOURCE Core/Src/xj.c APPEND PROPERTY COMPILE_DEFINITIONS GrayState_Detect=App_GrayState_Detect)
 
 target_compile_definitions(CarrotCup PRIVATE XIN_CHE)
 add_subdirectory(cmake/stm32cubemx)

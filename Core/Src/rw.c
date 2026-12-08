@@ -183,7 +183,6 @@ static void yk_rw(void *arg)
                 int bc[4];
                 CarControl c=Radio_Read();
                 bool hh=yk_js(&c,zb);
-                GrayState_Detect(&c,sj,zb);
                 dp_du();
 
                 if(c.mode==CAR_DRIVE)

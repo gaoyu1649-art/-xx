@@ -65,7 +65,6 @@ bool dp_hy(const int zb[4]);
 int dp_jb(int z,bool hy,int *sx);
 void lun_pid(int zb[4],int bc[4],uint32_t dt,CarMode ms);
 void lun_kh(int zb[4],uint32_t dt);
-void GrayState_Detect(const CarControl *car,uint32_t now,int zb[4]);
 bool lun_jc(const LunPz pz[4]);
 bool yk_js(const CarControl *c,int zb[4]);
 void yd_ji(const CarControl *c,uint32_t dt);
