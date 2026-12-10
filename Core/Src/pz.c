@@ -7,7 +7,7 @@ const DjPz dj_pz[3] = {
     [DJ_LIFT]   = {1, 0,    0,    0, 0},  // 360° 定时，运行前读取实际模式
 };
 
-const int gantry_up_position=1500;
+const int clamp_home_position=1500;  // 上电位置未读到时使用的夹爪回位点
 const int gantry_down_position=2350;  // P 越大越往下，2300～2400 之间按现场行程微调
 const unsigned gantry_ms_per_100_p=150;
 

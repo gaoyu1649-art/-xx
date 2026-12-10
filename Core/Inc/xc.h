@@ -16,7 +16,7 @@
 #define STRAFE_YAW_KD 0.8f             // RPM / (度/秒)
 #define STRAFE_YAW_I_MAX_RPM 32.0f
 #define YK_ZB_SX 75
-#define XZ_ZB_SX 75
+#define XZ_ZB_SX 60
 #define ZX_ZB_SX 85
 #define YAW_FX 1       // 轮位校正后，转向混控与 IMU 航向同号
 #define YAW_KP 1.1f    // 角度环比例(每偏1度补多少%占空比)
@@ -44,7 +44,8 @@ typedef struct {
 } DjJg;
 
 extern const DjPz dj_pz[3];
-extern const int gantry_up_position,gantry_down_position;
+extern const int clamp_home_position;
+extern const int gantry_down_position;
 extern const unsigned gantry_ms_per_100_p;
 extern const unsigned arm_step_ms[DJ_AXIS_COUNT],arm_refresh_ms;
 extern const unsigned lift_speed_p,lift_frame_ms,lift_refresh_ms,lift_voltage_min;
@@ -65,18 +66,18 @@ void dj_cs(void);
 void dj_tan(void);
 void dj_sd(int i,int fx,bool new_gesture);
 void dj_gantry(CarMode mode, int target);
-void dj_biao(int i);
+void dj_home(void);
 const DjPz *sd_fw(int i);
 bool sd_yx(void);
 bool sd_clamp_step_allowed(void);
-bool gantry_allowed(CarMode mode);
+bool arm_position_allowed(CarMode mode);
 int du_ms(int bh);
 int du_wz(int bh);
 int du_voltage(int bh);
 int dj_bz(const DjPz *p);
 bool fa_wz(int i,int dq,int wz);
-bool fa_clamp_enable(void);
-bool fa_gantry(CarMode mode,int target,int duration);
+bool fa_clamp_enable(bool manual);
+bool fa_axis_position(int axis,CarMode mode,int target,int duration);
 bool fa_lift(int direction);
 bool fa_lift_neutral(void);
 bool fa_stop(int bh);

@@ -37,11 +37,19 @@ static int zhou(const RcStick *s, int i)
     return fang(s->s);
 }
 
+static unsigned active_arm_axes(const RcStick *s)
+{
+    unsigned axes=0;
+    for(int i=0;i<DJ_AXIS_COUNT;i++) {
+        if(zhou(s,i)!=0) axes|=1u<<i;
+    }
+    return axes;
+}
 
 static void dj_rw(void *arg)
 {
     bool armed=false;
-    bool calibration_latched=false;
+    unsigned blocked_axes=0;
     bool k1=false;
     bool startup=true;
     int previous_axis=-1,previous_direction=0;
@@ -58,8 +66,7 @@ static void dj_rw(void *arg)
             bool fold=mode==CAR_AUTO || (startup && mode==CAR_STOP);
             previous_mode=mode;
             startup=false;
-            if(mode==CAR_DRIVE) dj_gantry(mode,gantry_up_position);
-            else if(fold) dj_gantry(mode,gantry_down_position);
+            if(fold) dj_gantry(mode,gantry_down_position);
             c=Radio_Read();
         }
         bool an=false;
@@ -75,10 +82,22 @@ static void dj_rw(void *arg)
         }
         k1=an;
 
+        if(Radio_TakeArmHome()) {
+            armed=false;
+            previous_axis=-1;
+            dj_home();
+            /* 只等待仍被拨住的轴回中，中心位的轴可以直接接收下一次手势。 */
+            c=Radio_Read();
+            armed=c.mode==CAR_ARM && c.connected && !dj_jt;
+            blocked_axes=active_arm_axes(&c.stick);
+            osDelay(15);
+            continue;
+        }
+
         if(c.mode!=CAR_ARM || !c.connected || dj_jt)
         {
             armed=false;
-            calibration_latched=false;
+            blocked_axes=0;
             previous_axis=-1;
         }
         else
@@ -92,27 +111,26 @@ static void dj_rw(void *arg)
                     gs++;
                     sd_i=i;
                     sd_fx=fx;
+                } else {
+                    blocked_axes&=~(1u<<i);
                 }
                 i++;
             }
             if(gs==0) {
                 armed=true;
-                calibration_latched=false;
                 previous_axis=-1;
             } else if(gs==1 && armed) {
-                if(c.stick.keys==4 && !calibration_latched) {
-                    dj_biao(sd_i);
-                    calibration_latched=true;
-                }
-                if(c.stick.keys==0) {
+                if(c.stick.keys==0 && !(blocked_axes & (1u<<sd_i))) {
                     bool first=previous_axis!=sd_i || previous_direction!=sd_fx;
                     dj_sd(sd_i,sd_fx,first);
                     int status=dj_jg[sd_i].zt;
-                    if(status!=DJ_MS && status!=DJ_WZ && status!=DJ_FS) {
+                    if(status==DJ_OK) {
                         previous_axis=sd_i;
                         previous_direction=sd_fx;
+                    } else {
+                        previous_axis=-1;
+                        if(status!=DJ_JT) blocked_axes|=1u<<sd_i;
                     }
-                    if(status==DJ_STOP_FAIL || status==DJ_FK || status==DJ_LOW_VOLTAGE) armed=false;
                 }
             }
         }
@@ -120,11 +138,11 @@ static void dj_rw(void *arg)
     }
 }
 
-bool gantry_allowed(CarMode mode)
+bool arm_position_allowed(CarMode mode)
 {
     CarControl c=Radio_Read();
     if(dj_jt || c.mode!=mode) return false;
-    return mode==CAR_STOP || (c.connected && (mode==CAR_DRIVE || mode==CAR_AUTO));
+    return mode==CAR_STOP || (c.connected && (mode==CAR_ARM || mode==CAR_AUTO));
 }
 
 static bool arm_input_allowed(bool allow_neutral)
@@ -133,7 +151,7 @@ static bool arm_input_allowed(bool allow_neutral)
     if(c.connected==false) return false;
     if(c.mode!=CAR_ARM) return false;
     if(dj_jt==true) return false;
-    if(c.stick.keys!=0) return false;
+    if(c.stick.keys!=0 || c.arm_home_requested) return false;
     int direction=zhou(&c.stick,sd_i);
     if(direction!=sd_fx && !(allow_neutral && direction==0)) return false;
     for(int i=0;i<DJ_AXIS_COUNT;i++)

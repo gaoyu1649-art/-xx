@@ -6,5 +6,6 @@
 void Radio_Start(void);
 void Radio_Poll(void);
 CarControl Radio_Read(void);
+bool Radio_TakeArmHome(void);
 
 #endif

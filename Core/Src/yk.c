@@ -13,6 +13,7 @@ void Control_CheckLink(CarControl *c, uint32_t sj)
     }
     c->connected = false;
     c->mode = CAR_STOP;
+    c->arm_home_requested=false;
     memset(&c->stick, 0, sizeof(c->stick));
 }
 
@@ -35,13 +36,14 @@ static int yg(int z, int sq)
 
 void Control_Accept(CarControl *c, const RcStick *s, uint32_t sj)
 {
-    bool k3=false,k4=false,k8=false;
+    bool k3=false,k4=false,k5=false,k8=false;
 
     Control_CheckLink(c,sj);
     if(c->connected==true)
     {
         if(s->keys==1 &&(c->previous_keys & 1)==0) k3=true;
         if(s->keys==2 &&(c->previous_keys & 2)==0) k4=true;
+        if(s->keys==RC_KEY_K5 && !(c->previous_keys & RC_KEY_K5)) k5=true;
         if(s->keys==16 && (c->previous_keys & 16)==0) k8=true;
     }
 
@@ -53,8 +55,10 @@ void Control_Accept(CarControl *c, const RcStick *s, uint32_t sj)
     dj_jt=(s->keys & 8)!=0;
     if(dj_jt) {
         c->mode=CAR_STOP;
+        c->arm_home_requested=false;
         return;
     }
+    if(k5 && c->mode==CAR_ARM) c->arm_home_requested=true;
 
     CarMode requested;
     if(k8) requested=CAR_AUTO;
@@ -64,6 +68,7 @@ void Control_Accept(CarControl *c, const RcStick *s, uint32_t sj)
 
     if(c->mode==requested) {
         c->mode=CAR_STOP;
+        c->arm_home_requested=false;
         return;
     }
     if(yg(s->x,110)!=0 || yg(s->y,110)!=0 || yg(s->w,220)!=0 ||
@@ -73,6 +78,7 @@ void Control_Accept(CarControl *c, const RcStick *s, uint32_t sj)
         return;
     }
     c->mode=requested;
+    c->arm_home_requested=false;
 }
 
 bool yk_js(const CarControl *c, int zb[4])
@@ -101,6 +107,7 @@ bool yk_js(const CarControl *c, int zb[4])
         else if(abs(x)<=abs(y)/6) x=0;
     }
     bool hh=(x!=0)+(y!=0)+(w!=0)>1;
+    if(hh) w=w*XZ_ZB_SX/YK_ZB_SX;
 
     z[0]=x-y-w;
     z[1]=x+y-w;

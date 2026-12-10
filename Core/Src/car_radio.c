@@ -106,3 +106,13 @@ CarControl Radio_Read(void)
     Control_CheckLink(&copy, HAL_GetTick());
     return copy;
 }
+
+bool Radio_TakeArmHome(void)
+{
+    taskENTER_CRITICAL();
+    Control_CheckLink(&radio_control, HAL_GetTick());
+    bool requested=radio_control.mode==CAR_ARM && radio_control.arm_home_requested;
+    radio_control.arm_home_requested=false;
+    taskEXIT_CRITICAL();
+    return requested;
+}

@@ -10,12 +10,12 @@
 #define CK_DENG 45u
 
 typedef struct {
-    uint32_t cs,fs,n;
+    uint32_t cs,fs,n,timeout;
     uint8_t z[24];
 } CkJl;
 
 volatile uint32_t ck_tj[4];
-volatile CkJl ck_jl[3][2];
+volatile CkJl ck_jl[DJ_AXIS_COUNT][3]; // 每轴的模式、位置、停止查询
 volatile int ck_tan[5][3];
 volatile uint8_t ck_tan_bm[32];
 volatile uint32_t ck_tan_jd;
@@ -198,6 +198,7 @@ static int cx(int bh, const char *ml, uint8_t *hf, uint32_t sx)
         {
             if(strcmp(ml,"PMOD")==0) jl=&ck_jl[i][0];
             if(strcmp(ml,"PRAD")==0) jl=&ck_jl[i][1];
+            if(strcmp(ml,"PDST")==0) jl=&ck_jl[i][2];
         }
     }
 
@@ -280,6 +281,7 @@ static int cx(int bh, const char *ml, uint8_t *hf, uint32_t sx)
     USART2->CR1 &= ~USART_CR1_RXNEIE;
 #endif
     if(cd>0) ck_tj[3]++;
+    else if(jl!=NULL) jl->timeout++;
     return cd;
 }
 
@@ -300,7 +302,13 @@ int du_wz(int bh)
 {
     uint8_t h[CK_CD];
     int n=cx(bh,"PRAD",h,CK_DENG);
-    return du_p(h,n);
+    int position=du_p(h,n);
+    if(position<0) {
+        deng(2u);
+        n=cx(bh,"PRAD",h,CK_DENG);
+        position=du_p(h,n);
+    }
+    return position;
 }
 
 int du_voltage(int bh)
@@ -355,19 +363,21 @@ bool fa_lift_neutral(void)
     return move_frame(dj_pz[DJ_LIFT].bh,1500,1,false);
 }
 
-bool fa_gantry(CarMode mode,int target,int duration)
+bool fa_axis_position(int axis,CarMode mode,int target,int duration)
 {
-    const DjPz *p=&dj_pz[DJ_GANTRY];
+    if(axis!=DJ_GANTRY && (axis!=DJ_CLAMP || mode!=CAR_ARM)) return false;
+    const DjPz *p=&dj_pz[axis];
     if(target<p->xd || target>p->sd || duration<1 || duration>9999) return false;
-    if(!gantry_allowed(mode)) return false;
+    if(!arm_position_allowed(mode)) return false;
     return move_frame(p->bh,target,duration,false);
 }
 
-bool fa_clamp_enable(void)
+bool fa_clamp_enable(bool manual)
 {
+    if(!manual && !arm_position_allowed(CAR_ARM)) return false;
     uint8_t frame[]="#000PULR!";
     sz(frame+1,dj_pz[DJ_CLAMP].bh,3);
-    return fs(frame,(int)(sizeof(frame)-1),false,true);
+    return fs(frame,(int)(sizeof(frame)-1),false,manual);
 }
 
 bool fa_wz(int i, int dq, int wz)

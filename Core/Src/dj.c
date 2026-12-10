@@ -8,7 +8,7 @@ volatile bool gantry_busy;
 volatile int lift_bus_voltage=-1;
 
 static DjPz sd_pz[DJ_AXIS_COUNT];
-static int dy[DJ_AXIS_COUNT],dy_ms[DJ_AXIS_COUNT];
+static int clamp_initial_position=-1;
 
 static bool xf_nei(const DjPz *p, int z)
 {
@@ -49,12 +49,12 @@ int dj_bz(const DjPz *p)
 void dj_cs(void)
 {
     dj_wc=false;
+    clamp_initial_position=-1;
     for(int i=0;i<DJ_AXIS_COUNT;i++)
     {
         const DjPz *p=&dj_pz[i];
         volatile DjJg *j=&dj_jg[i];
         sd_pz[i]=*p;
-        dy_ms[i]=0;
         *j=(DjJg){ .bh=p->bh, .zt=DJ_HAO, .ms=-1, .qs=-1, .mb=-1, .dh=-1, .fh=-1 };
         if(!bh_jc(i)) continue;
 
@@ -75,40 +75,9 @@ void dj_cs(void)
             continue;
         }
         j->zt=xf_nei(p,j->qs) ? DJ_OK : DJ_YJ;
+        if(i==DJ_CLAMP && j->zt==DJ_OK) clamp_initial_position=j->qs;
     }
     dj_wc=true;
-}
-
-void dj_biao(int i)
-{
-    if(i<0 || i>=DJ_AXIS_COUNT || i==DJ_LIFT || !dj_wc || dj_jt || !bh_jc(i)) return;
-
-    const DjPz *p=&dj_pz[i];
-    int ms=du_ms(p->bh);
-    int z=du_wz(p->bh);
-    deng(30);
-    if(!angle_mode(ms) || !xf_nei(p,z) || du_wz(p->bh)!=z)
-    {
-        dy_ms[i]=0;
-        return;
-    }
-
-    if(dy_ms[i]!=ms)
-    {
-        dy[i]=z;
-        dy_ms[i]=ms;
-        return;
-    }
-
-    int d=abs(z-dy[i]);
-    if(d<12 || d>100) return;
-
-    sd_pz[i]=*p;
-    sd_pz[i].ms=ms;
-    sd_pz[i].xd=z<dy[i] ? z : dy[i];
-    sd_pz[i].sd=sd_pz[i].xd+d;
-    sd_pz[i].jd=1;
-    dy_ms[i]=0;
 }
 
 static bool wait_while_allowed(unsigned duration,bool (*allowed)(void))
@@ -127,24 +96,27 @@ static int stop_motion(int id, int status)
     return DJ_STOP_FAIL;
 }
 
-static int position_gantry(CarMode mode,int target)
+static int position_axis(int axis,CarMode mode,int target)
 {
-    const DjPz *p=&dj_pz[DJ_GANTRY];
-    volatile DjJg *j=&dj_jg[DJ_GANTRY];
+    const DjPz *p=&dj_pz[axis];
+    volatile DjJg *j=&dj_jg[axis];
     j->mb=target;
     j->dh=-1;
+    if(!bh_jc(axis)) return DJ_HAO;
     if(!xf_nei(p,target)) return DJ_PZ;
 
     int start=-1;
     for(unsigned attempt=0;attempt<3;attempt++) {
-        if(!gantry_allowed(mode)) return DJ_JT;
+        if(!arm_position_allowed(mode)) return DJ_JT;
         j->ms=du_ms(p->bh);
-        if(j->ms>0 && j->ms!=3 && j->ms!=4) return DJ_MS;
+        bool valid=axis==DJ_GANTRY ? j->ms==3 || j->ms==4 : angle_mode(j->ms);
+        if(j->ms>0 && !valid) return DJ_MS;
         if(j->ms>0 && (start=du_wz(p->bh))>=0) break;
         if(attempt<2) deng(80u);
     }
     if(j->ms<=0) return DJ_MS;
     if(start<0) return DJ_WZ;
+    sd_pz[axis].ms=j->ms;
     j->qs=start;
     if(start<p->xd-12 || start>p->sd+12) return DJ_YJ;
     if(abs(start-target)<=12) {
@@ -154,12 +126,17 @@ static int position_gantry(CarMode mode,int target)
 
     int duration=250+abs(target-start)*(int)gantry_ms_per_100_p/100;
     j->zt=DJ_YD;
-    if(!fa_gantry(mode,target,duration)) return stop_motion(p->bh,DJ_FS);
+    if(axis==DJ_CLAMP) {
+        if(!fa_clamp_enable(false)) return DJ_FS;
+        deng(20u);
+        if(!arm_position_allowed(mode)) return DJ_JT;
+    }
+    if(!fa_axis_position(axis,mode,target,duration)) return stop_motion(p->bh,DJ_FS);
     for(int elapsed=0;elapsed<duration+200;elapsed+=20) {
-        if(!gantry_allowed(mode)) return stop_motion(p->bh,DJ_JT);
+        if(!arm_position_allowed(mode)) return stop_motion(p->bh,DJ_JT);
         deng(20u);
     }
-    if(!gantry_allowed(mode)) return stop_motion(p->bh,DJ_JT);
+    if(!arm_position_allowed(mode)) return stop_motion(p->bh,DJ_JT);
     j->dh=du_wz(p->bh);
     if(j->dh<0) return DJ_WZ;
     return abs(j->dh-target)<=20 ? DJ_OK : DJ_FK;
@@ -167,9 +144,33 @@ static int position_gantry(CarMode mode,int target)
 
 void dj_gantry(CarMode mode,int target)
 {
-    if(!dj_wc || !gantry_allowed(mode)) return;
+    if(!dj_wc || !arm_position_allowed(mode)) return;
     gantry_busy=true;
-    dj_jg[DJ_GANTRY].zt=position_gantry(mode,target);
+    dj_jg[DJ_GANTRY].zt=position_axis(DJ_GANTRY,mode,target);
+    gantry_busy=false;
+}
+
+static bool home_allowed(void)
+{
+    return arm_position_allowed(CAR_ARM);
+}
+
+void dj_home(void)
+{
+    if(!dj_wc || !home_allowed()) return;
+    gantry_busy=true;
+
+    /* 360° 定时轴没有绝对行程反馈。停止输出，保留当前高度。 */
+    (void)fa_lift_neutral();
+    int stopped=stop_motion(dj_pz[DJ_LIFT].bh,DJ_OK);
+    dj_jg[DJ_LIFT].zt=stopped;
+    /* 如果未获停止回包，等最后一个定时驱动帧到期再移动角度轴。 */
+    if((stopped!=DJ_STOP_FAIL || wait_while_allowed(lift_frame_ms,home_allowed)) && home_allowed()) {
+        int home=clamp_initial_position>=0 ? clamp_initial_position : clamp_home_position;
+        dj_jg[DJ_CLAMP].zt=position_axis(DJ_CLAMP,CAR_ARM,home);
+        if(home_allowed())
+            dj_jg[DJ_GANTRY].zt=position_axis(DJ_GANTRY,CAR_ARM,gantry_down_position);
+    }
     gantry_busy=false;
 }
 
@@ -224,7 +225,7 @@ static int move_angle(int i,const DjPz *p,volatile DjJg *j,int direction,bool ne
     if(!sd_yx()) return DJ_JT;
 
     if(i==DJ_CLAMP && new_gesture) {
-        if(!fa_clamp_enable()) return DJ_FS;
+        if(!fa_clamp_enable(true)) return DJ_FS;
         deng(20u);
         if(!sd_yx()) return DJ_JT;
     }
