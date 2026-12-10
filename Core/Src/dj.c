@@ -1,98 +1,98 @@
 #include "xc.h"
+#include "cmsis_os.h"
 #include <stdlib.h>
 
-volatile DjJg dj_jg[3];
+volatile DjJg dj_jg[DJ_AXIS_COUNT];
 volatile bool dj_wc,dj_jt;
+volatile bool gantry_busy;
+volatile int lift_bus_voltage=-1;
 
-static DjPz sd_pz[3];
-static int dy[3],dy_ms[3];
+static DjPz sd_pz[DJ_AXIS_COUNT];
+static int dy[DJ_AXIS_COUNT],dy_ms[DJ_AXIS_COUNT];
 
 static bool xf_nei(const DjPz *p, int z)
 {
-    if(z>=p->xd && z<=p->sd) return true;
-    else return false;
+    return z>=p->xd && z<=p->sd;
 }
 
 static bool bh_jc(int i)
 {
     int bh=dj_pz[i].bh;
     if(bh<0 || bh>254) return false;
-    for(int j=0;j<3;j++)
-    {
-        if(j!=i && dj_pz[j].bh==bh)
-            return false;
-    }
+    for(int j=0;j<DJ_AXIS_COUNT;j++)
+        if(j!=i && dj_pz[j].bh==bh) return false;
     return true;
+}
+
+static bool angle_mode(int mode)
+{
+    return mode>=1 && mode<=4;
+}
+
+static bool timed_mode(int mode)
+{
+    return mode==7 || mode==8;
 }
 
 const DjPz *sd_fw(int i)
 {
-    if(dj_wc==true && sd_pz[i].ms!=0)
-        return &sd_pz[i];
+    if(dj_wc && sd_pz[i].ms!=0) return &sd_pz[i];
     return &dj_pz[i];
 }
 
 int dj_bz(const DjPz *p)
 {
-    if(p->ms<1 || p->ms>4) return 0;
-    if(p->jd!=1 && p->jd!=2) return 0;
-    if(p->ms<=2)
-        return 2000*p->jd/270;
-    else
-        return 2000*p->jd/180;
+    if(!angle_mode(p->ms) || p->jd<1 || p->jd>10) return 0;
+    return 2000*p->jd/(p->ms<=2 ? 270 : 180);
 }
 
-static int dj_dong(int i, int dq, int mb, int bz, volatile int *dh, bool *fs)
+void dj_cs(void)
 {
-    const DjPz *p=sd_fw(i);
-    int qs=dj_jg[i].qs;
-
-    if(dj_jt==true) return DJ_JT;
-    if(xf_nei(p,dq)==false || xf_nei(p,mb)==false) return DJ_YJ;
-    if(abs(mb-dq)>bz || abs(mb-qs)>bz) return DJ_YJ;
-
-    *fs=true;
-    if(fa_wz(i,dq,mb)==false) return DJ_FS;
-
-    int j=0;
-    while(j<12)
+    dj_wc=false;
+    for(int i=0;i<DJ_AXIS_COUNT;i++)
     {
-        deng(30);
-        if(dj_jt==true) return DJ_JT;
-        if(dj_wc==true && sd_yx()==false) return DJ_JT;
+        const DjPz *p=&dj_pz[i];
+        volatile DjJg *j=&dj_jg[i];
+        sd_pz[i]=*p;
+        dy_ms[i]=0;
+        *j=(DjJg){ .bh=p->bh, .zt=DJ_HAO, .ms=-1, .qs=-1, .mb=-1, .dh=-1, .fh=-1 };
+        if(!bh_jc(i)) continue;
 
-        int z=du_wz(p->bh);
-        *dh=z;
-        if(z<0) return DJ_WZ;
-        if(xf_nei(p,z)==false || abs(z-qs)>bz) return DJ_YJ;
-        if(mb>dq && z<dq-1) return DJ_FK;
-        if(mb<dq && z>dq+1) return DJ_FK;
-        j++;
+        j->ms=du_ms(p->bh);
+        j->zt=DJ_MS;
+        if(i==DJ_LIFT)
+        {
+            if(timed_mode(j->ms)) j->zt=DJ_OK;
+            continue;
+        }
+        if(!angle_mode(j->ms)) continue;
+        sd_pz[i].ms=j->ms;
+
+        j->qs=du_wz(p->bh);
+        if(j->qs<0)
+        {
+            j->zt=DJ_WZ;
+            continue;
+        }
+        j->zt=xf_nei(p,j->qs) ? DJ_OK : DJ_YJ;
     }
-
-    if(abs(*dh-mb)>2) return DJ_FK;
-    return DJ_OK;
+    dj_wc=true;
 }
 
 void dj_biao(int i)
 {
-    if(i<0 || i>=3) return;
-    if(dj_wc==false || dj_jt==true) return;
-    if(bh_jc(i)==false || dj_pz[i].ms!=0) return;
+    if(i<0 || i>=DJ_AXIS_COUNT || i==DJ_LIFT || !dj_wc || dj_jt || !bh_jc(i)) return;
 
-    int bh=dj_pz[i].bh;
-    int ms=du_ms(bh);
-    int z=du_wz(bh);
+    const DjPz *p=&dj_pz[i];
+    int ms=du_ms(p->bh);
+    int z=du_wz(p->bh);
     deng(30);
-
-    if(ms<1 || ms>4 || z<500 || z>2500 || du_wz(bh)!=z)
+    if(!angle_mode(ms) || !xf_nei(p,z) || du_wz(p->bh)!=z)
     {
-        sd_pz[i].ms=0;
         dy_ms[i]=0;
         return;
     }
 
-    sd_pz[i].ms=0;
     if(dy_ms[i]!=ms)
     {
         dy[i]=z;
@@ -101,168 +101,190 @@ void dj_biao(int i)
     }
 
     int d=abs(z-dy[i]);
-    if(d>=12 && d<=100)
-    {
-        int xd;
-        if(z<dy[i]) xd=z;
-        else xd=dy[i];
+    if(d<12 || d>100) return;
 
-        sd_pz[i].bh=bh;
-        sd_pz[i].ms=ms;
-        sd_pz[i].xd=xd;
-        sd_pz[i].sd=xd+d;
-        sd_pz[i].jd=1;
-        dy_ms[i]=0;
-    }
+    sd_pz[i]=*p;
+    sd_pz[i].ms=ms;
+    sd_pz[i].xd=z<dy[i] ? z : dy[i];
+    sd_pz[i].sd=sd_pz[i].xd+d;
+    sd_pz[i].jd=1;
+    dy_ms[i]=0;
 }
 
-void dj_cs(void)
+static bool wait_while_allowed(unsigned duration,bool (*allowed)(void))
 {
-    int i=0;
-    while(i<3)
+    for(unsigned elapsed=0;elapsed<duration;elapsed+=20u)
     {
-        volatile DjJg *j=&dj_jg[i];
-        const DjPz *p=&dj_pz[i];
+        if(!allowed()) return false;
+        deng(20u);
+    }
+    return allowed();
+}
 
-        j->bh=p->bh;
-        j->zt=DJ_DAI;
-        j->ms=-1;
-        j->qs=-1;
-        j->mb=-1;
-        j->dh=-1;
-        j->fh=-1;
-        j->sl=0;
-        if(bh_jc(i)==false)
-        {
-            j->zt=DJ_HAO;
-            i++;
-            continue;
-        }
+static int stop_motion(int id, int status)
+{
+    if(fa_stop(id) || fa_stop(id)) return status;
+    return DJ_STOP_FAIL;
+}
+
+static int position_gantry(CarMode mode,int target)
+{
+    const DjPz *p=&dj_pz[DJ_GANTRY];
+    volatile DjJg *j=&dj_jg[DJ_GANTRY];
+    j->mb=target;
+    j->dh=-1;
+    if(!xf_nei(p,target)) return DJ_PZ;
+
+    int start=-1;
+    for(unsigned attempt=0;attempt<3;attempt++) {
+        if(!gantry_allowed(mode)) return DJ_JT;
         j->ms=du_ms(p->bh);
-        deng(15);
-        j->qs=du_wz(p->bh);
-        deng(15);
-        if(j->ms<1 || j->ms>4){
-            j->zt=DJ_MS;
-            i++;
-            continue;
-        }
-        if(j->qs<0){
-            j->zt=DJ_WZ;
-            i++;
-            continue;
-        }
-
-        int bz=dj_bz(p);
-        if(p->ms!=j->ms || bz==0 || p->xd<500 || p->sd>2500 || p->xd>=p->sd)
-        {
-            j->zt=DJ_PZ;
-            i++;
-            continue;
-        }
-
-        int qs=j->qs;
-        if(xf_nei(p,qs)==false){
-            j->zt=DJ_YJ;
-            i++;
-            continue;
-        }
-
-        int dq=du_wz(p->bh);
-        if(dq!=qs){
-            j->zt=DJ_BW;
-            i++;
-            continue;
-        }
-
-        int mb=qs+bz;
-        if(qs-p->xd > p->sd-qs) mb=qs-bz;
-        if(xf_nei(p,mb)==false){
-            j->zt=DJ_YJ;
-            i++;
-            continue;
-        }
-        if(dj_jt==true){
-            j->zt=DJ_JT;
-            i++;
-            continue;
-        }
-
-        j->mb=mb;
-        j->zt=DJ_YD;
-        bool fs=false;
-        int zt=dj_dong(i,dq,mb,bz,&j->dh,&fs);
-        if(zt==DJ_OK)
-        {
-            zt=dj_dong(i,j->dh,qs,bz,&j->fh,&fs);
-        }
-        if(fs==true) j->sl=fa_sl(p->bh);
-        if(j->sl==0 && zt==DJ_OK) zt=DJ_SL;
-        j->zt=zt;
-        if(zt!=DJ_OK) dj_jt=true;
-        deng(30);
-        i++;
+        if(j->ms>0 && j->ms!=3 && j->ms!=4) return DJ_MS;
+        if(j->ms>0 && (start=du_wz(p->bh))>=0) break;
+        if(attempt<2) deng(80u);
     }
-    dj_wc=true;
+    if(j->ms<=0) return DJ_MS;
+    if(start<0) return DJ_WZ;
+    j->qs=start;
+    if(start<p->xd-12 || start>p->sd+12) return DJ_YJ;
+    if(abs(start-target)<=12) {
+        j->dh=start;
+        return DJ_OK;
+    }
+
+    int duration=250+abs(target-start)*(int)gantry_ms_per_100_p/100;
+    j->zt=DJ_YD;
+    if(!fa_gantry(mode,target,duration)) return stop_motion(p->bh,DJ_FS);
+    for(int elapsed=0;elapsed<duration+200;elapsed+=20) {
+        if(!gantry_allowed(mode)) return stop_motion(p->bh,DJ_JT);
+        deng(20u);
+    }
+    if(!gantry_allowed(mode)) return stop_motion(p->bh,DJ_JT);
+    j->dh=du_wz(p->bh);
+    if(j->dh<0) return DJ_WZ;
+    return abs(j->dh-target)<=20 ? DJ_OK : DJ_FK;
 }
 
-
-void dj_sd(int i, int fx)
+void dj_gantry(CarMode mode,int target)
 {
-    if(i<0 || i>=3) return;
-    if(fx!=1 && fx!=-1) return;
-    if(dj_wc==false || dj_jt==true || bh_jc(i)==false) return;
+    if(!dj_wc || !gantry_allowed(mode)) return;
+    gantry_busy=true;
+    dj_jg[DJ_GANTRY].zt=position_gantry(mode,target);
+    gantry_busy=false;
+}
+
+static int move_lift(volatile DjJg *j, int direction)
+{
+    if(!timed_mode(j->ms)) return DJ_MS;
+    if(!sd_yx()) return DJ_JT;
+    j->zt=DJ_YD;
+    int status=DJ_OK;
+    unsigned low_samples=0;
+    uint32_t sampled_at=osKernelGetTickCount();
+    while(sd_yx() && status==DJ_OK) {
+        if(!fa_lift(direction)) {
+            status=DJ_FS;
+            break;
+        }
+        uint32_t sent_at=osKernelGetTickCount();
+        while(sd_yx() && osKernelGetTickCount()-sent_at<lift_refresh_ms) {
+            uint32_t now=osKernelGetTickCount();
+            if(now-sampled_at>=160u) {
+                sampled_at=now;
+                int voltage=du_voltage(j->bh);
+                if(voltage>=0) lift_bus_voltage=voltage;
+                low_samples=(voltage>=0 && (unsigned)voltage<lift_voltage_min) ? low_samples+1u : 0u;
+                if(low_samples>=2u) {
+                    status=DJ_LOW_VOLTAGE;
+                    break;
+                }
+            }
+            deng(10u);
+        }
+    }
+
+    (void)fa_lift_neutral();
+    int stopped=stop_motion(j->bh,status);
+    return status==DJ_LOW_VOLTAGE ? status : stopped;
+}
+
+static int move_angle(int i,const DjPz *p,volatile DjJg *j,int direction,bool new_gesture)
+{
+    if(!angle_mode(j->ms)) return DJ_MS;
+    int step=dj_bz(p);
+    if(j->ms!=p->ms || step==0 || p->xd>=p->sd) return DJ_PZ;
+
+    int current=du_wz(p->bh);
+    j->qs=current;
+    if(current<0) return DJ_WZ;
+    if(!xf_nei(p,current)) return DJ_YJ;
+
+    int end=direction>0 ? p->sd : p->xd;
+    if(abs(end-current)<=4) return DJ_OK;
+    if(!sd_yx()) return DJ_JT;
+
+    if(i==DJ_CLAMP && new_gesture) {
+        if(!fa_clamp_enable()) return DJ_FS;
+        deng(20u);
+        if(!sd_yx()) return DJ_JT;
+    }
+    unsigned duration=arm_step_ms[i];
+    bool (*allowed)(void)=i==DJ_CLAMP ? sd_clamp_step_allowed : sd_yx;
+    int progress_pos=current;
+    uint32_t progress_at=osKernelGetTickCount();
+    for(;;) {
+        int target=current+direction*step;
+        if(target>p->sd) target=p->sd;
+        if(target<p->xd) target=p->xd;
+        j->qs=current;
+        j->mb=target;
+        j->zt=DJ_YD;
+        if(!fa_wz(i,current,target)) return stop_motion(p->bh,DJ_FS);
+
+        unsigned wait=target==end || duration<arm_refresh_ms ? duration : arm_refresh_ms;
+        if(!wait_while_allowed(wait,allowed)) return stop_motion(p->bh,DJ_JT);
+        current=du_wz(p->bh);
+        bool held=sd_yx();
+        if(!held && wait<duration) {
+            if(!wait_while_allowed(duration-wait,allowed)) return stop_motion(p->bh,DJ_JT);
+            current=du_wz(p->bh);
+        }
+        j->dh=current;
+        if(current<0) return stop_motion(p->bh,DJ_WZ);
+        if(!xf_nei(p,current)) return stop_motion(p->bh,DJ_YJ);
+        if(!allowed()) return stop_motion(p->bh,DJ_JT);
+        if(!held || abs(end-current)<=4) return abs(current-target)<=12 ? DJ_OK : DJ_FK;
+
+        uint32_t now=osKernelGetTickCount();
+        if((current-progress_pos)*direction>=5) {
+            progress_pos=current;
+            progress_at=now;
+        } else if(now-progress_at>=500u) {
+            (void)stop_motion(p->bh,DJ_FK);
+            return DJ_FK;
+        }
+        if(!sd_yx()) return stop_motion(p->bh,DJ_JT);
+    }
+}
+
+void dj_sd(int i,int fx,bool new_gesture)
+{
+    if(i<0 || i>=DJ_AXIS_COUNT || (fx!=1 && fx!=-1) || !dj_wc || dj_jt || !bh_jc(i)) return;
+    if(!sd_yx()) return;
 
     const DjPz *p=sd_fw(i);
     volatile DjJg *j=&dj_jg[i];
-
     j->ms=du_ms(p->bh);
-    deng(15);
-    j->qs=du_wz(p->bh);
+    if(i!=DJ_LIFT && p->ms==0 && angle_mode(j->ms))
+    {
+        sd_pz[i]=*p;
+        sd_pz[i].ms=j->ms;
+        p=&sd_pz[i];
+    }
+    j->qs=-1;
     j->mb=-1;
     j->dh=-1;
     j->fh=-1;
     j->sl=0;
-
-    int bz=dj_bz(p);
-    if(j->ms<1 || j->ms>4){
-        j->zt=DJ_MS;
-        return;
-    }
-    if(j->qs<0){
-        j->zt=DJ_WZ;
-        return;
-    }
-    if(bz==0 || j->ms!=p->ms || p->xd<500 || p->sd>2500 || p->xd>=p->sd){
-        j->zt=DJ_PZ;
-        return;
-    }
-
-    int dq=du_wz(p->bh);
-    if(dq!=j->qs){
-        j->zt=DJ_BW;
-        return;
-    }
-
-    int mb=dq+fx*bz;
-    if(xf_nei(p,dq)==false || xf_nei(p,mb)==false){
-        j->zt=DJ_YJ;
-        return;
-    }
-    if(sd_yx()==false){
-        j->zt=DJ_JT;
-        return;
-    }
-
-    j->mb=mb;
-    j->zt=DJ_YD;
-    bool fs=false;
-    int zt=dj_dong(i,dq,mb,bz,&j->dh,&fs);
-    if(fs==true)
-    {
-        j->sl=fa_sl(p->bh);
-        if(j->sl==0) zt=DJ_SL;
-    }
-    if(zt!=DJ_OK && zt!=DJ_JT) dj_jt=true;
-    j->zt=zt;
+    j->zt=i==DJ_LIFT ? move_lift(j,fx) : move_angle(i,p,j,fx,new_gesture);
 }

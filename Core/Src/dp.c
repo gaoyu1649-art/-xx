@@ -3,12 +3,14 @@
 #include "bsp_motor.h"
 #include <stdlib.h>
 
+enum { DIRECT_PWM_STEP=6, CLOSED_PWM_STEP=9 };
+
 static int sc[4];
 static uint16_t sc_js[4];
-#define HY_QB 50
 
 volatile int lun_zb[4];
 volatile int32_t lun_js[4];
+volatile bool dp_ok;
 
 bool dp_hy(const int zb[4])
 {
@@ -30,15 +32,30 @@ bool dp_zhix(const int zb[4])
 bool dp_cs(void)
 {
     if(lun_jc(lun_pz)==false) return false;
-    if(!Motor_StartPwm() || !Encoder_StartCounters()) return false;
-
-    int i=0;
-    while(i<4)
-    {
-        sc_js[i]=Encoder_ReadCount(i+1);
-        i++;
-    }
+    if(!Encoder_StartCounters() || !Motor_StartPwm()) return false;
+    Motor_Brake();
+    dp_sync_counts();
     return true;
+}
+
+void dp_sync_counts(void)
+{
+    for(int i=0;i<4;i++) {
+        sc_js[i]=Encoder_ReadCount(i+1);
+        sc[i]=0;
+        lun_zb[i]=0;
+        lun_js[i]=0;
+    }
+}
+
+int dp_strafe_jb(int rpm)
+{
+    int speed=abs(rpm);
+    const int min_rpm=STRAFE_MIN_COMMAND*4;
+    if(speed<min_rpm) return speed*STRAFE_LOW_BASE_PWM/min_rpm;
+    if(speed>STRAFE_WHEEL_MAX_RPM) speed=STRAFE_WHEEL_MAX_RPM;
+    int duty=43+speed*31/STRAFE_WHEEL_MAX_RPM;
+    return duty<STRAFE_LOW_BASE_PWM ? STRAFE_LOW_BASE_PWM : duty;
 }
 
 int dp_jb(int z, bool hy, int *sx)
@@ -47,86 +64,32 @@ int dp_jb(int z, bool hy, int *sx)
     int jb;
     if(dx>40) dx=40;
 
-    if(hy==true)
+    if(hy)
     {
         *sx=LUN_ZB_SX;
-        jb=HY_QB+dx*(80-HY_QB)/40;
+        jb=dp_strafe_jb(dx*4);
     }
     else
     {
         *sx=60;
         jb=38+dx*16/25;
+        if(jb>*sx-6) jb=*sx-6;
     }
 
-    if(jb > *sx-6) jb = *sx-6;
     if(z==0) return 0;
     return jb;
 }
 
-static void xie(int i, int z, int bc, bool hy, int kh_sx, int qb)
+static void xie(int i,int z,int limit,int step)
 {
-    //防反转，先给一拍0
+    // 防反转，先给一拍 0；同向增大占空比也按步长上升。
     if((z>0 && sc[i]<0) || (z<0 && sc[i]>0))
         z=0;
 
-    int bu=6;
-    if(hy==true || qb>0) bu=12;
-    int shang=abs(sc[i])+bu;
-    if(qb>0 && sc[i]==0 && z!=0)
-    {
-        shang=qb;
-        if(kh_sx>=0 && shang>kh_sx) shang=kh_sx;
-        if(hy==true && shang>LUN_ZB_SX) shang=LUN_ZB_SX;
-        if(shang>100) shang=100;
-        if(kh_sx>=0)
-        {
-            if(z>0) z=shang;
-            else z=-shang;
-        }
-    }
-
-    if(kh_sx>=0)
-    {
-        if(qb<=0 || sc[i]!=0)
-        {
-            int sx=kh_sx;
-            if(sx>100) sx=100;
-            if(z>sx) z=sx;
-            if(z<-sx) z=-sx;
-        }
-    }
-    else
-    {
-        if(z!=0)
-        {
-            int dm,sx;
-            int bz=dp_jb(z,hy,&dm)+bc;
-            if(bz<1) bz=1;
-            if(bz>dm) bz=dm;
-
-            if(sc[i]!=0)
-            {
-                if(hy==true) sx=abs(sc[i])+12;
-                else sx=abs(sc[i])+6;
-            }
-            else
-            {
-                if(hy==true)
-                {
-                    if(qb>0) sx=shang;
-                    else sx=HY_QB;
-                }
-                else sx=38;
-            }
-            if(bz>sx) bz=sx;
-            if(z>0) z=bz;
-            else z=-bz;
-        }
-    }
-
-    // 8V 动力轨先缓起，停车可以直接归零。
-    if(z>shang) z=shang;
-    if(z<-shang) z=-shang;
+    int ceiling=abs(sc[i])+step;
+    if(ceiling>limit) ceiling=limit;
+    if(z>ceiling) z=ceiling;
+    if(z<-ceiling) z=-ceiling;
     Motor_WritePwm(i+1,z);
     sc[i]=z;
     lun_zb[i]=z;
@@ -154,38 +117,41 @@ void dp_kh(const int zb[4])
 
     for(int i=0;i<4;i++){
         const LunPz *p=&lun_pz[i];
-        xie(p->sc-1,zb[i]*p->df,0,false,sx,0);
+        xie(p->sc-1,zb[i]*p->df,sx,DIRECT_PWM_STEP);
     }
 }
 
 int dp_zx_jb(int z)
 {
-    int jb=45+abs(z)*25/30;
-    if(jb>ZX_ZB_SX-5) jb=ZX_ZB_SX-5;
+    int jb=38+abs(z)*32/33;
+    if(jb>70) jb=70;
     return jb;
 }
 
 void dp_xie(const int zb[4], const int bc[4])
 {
     bool hy=dp_hy(zb);
-    int qb=0;
-    if(hy==true)
-    {
-        if(zb[0]<0) qb=YPY_QB;
-        else qb=ZPY_QB;
-    }
     for(int i=0;i<4;i++)
     {
         const LunPz *p=&lun_pz[i];
-        xie(p->sc-1,zb[i]*p->df,bc[i],hy,-1,qb);
+        int z=zb[i]*p->df;
+        int limit;
+        int base;
+        if(hy) {
+            limit=LUN_ZB_SX;
+            base=dp_strafe_jb(yk_target_rpm[i]);
+        } else {
+            base=dp_jb(z,false,&limit);
+        }
+        int duty=base+bc[i];
+        if(duty<1) duty=1;
+        int pwm=z==0 ? 0 : (z>0 ? duty : -duty);
+        xie(p->sc-1,pwm,limit,hy ? CLOSED_PWM_STEP : DIRECT_PWM_STEP);
     }
 }
 
 void dp_zx(const int zb[4], const int bc[4])
 {
-    int qb;
-    if(zb[0]<0) qb=YPY_QB;
-    else qb=ZPY_QB;
     for(int i=0;i<4;i++)
     {
         const LunPz *p=&lun_pz[i];
@@ -197,6 +163,6 @@ void dp_zx(const int zb[4], const int bc[4])
             if(bz<1) bz=1;
             if(z<0) bz=-bz;
         }
-        xie(p->sc-1,bz,0,false,ZX_ZB_SX,qb);
+        xie(p->sc-1,bz,ZX_ZB_SX,CLOSED_PWM_STEP);
     }
 }

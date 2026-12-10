@@ -142,19 +142,13 @@ void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-  Motor_Init();
-  Encoder_Init();
   Gray_Init();
   PID_Init(&pid_l1);
   PID_Init(&pid_l2);
   PID_Init(&pid_r1);
   PID_Init(&pid_r2);
-  HAL_TIM_Base_Start(&htim1);
-  HAL_TIM_Base_Start(&htim2);
-  HAL_TIM_Base_Start(&htim3);
-  HAL_TIM_Base_Start(&htim4);
-  HAL_TIM_Base_Start(&htim5);
-  HAL_TIM_Base_Start(&htim8);
+  /* PWM 和编码器在任务启动前统一初始化一次。 */
+  dp_ok = dp_cs();
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -251,7 +245,7 @@ void GrayState_Detect(void *argument)
     }
     prev_mode = car.mode;
 
-    if (system == Done || !imu_ready) {
+    if (!dp_ok || gantry_busy || system == Done || !imu_ready) {
       vx = vy = omega = 0.0f;
     } else if (car.mode != CAR_AUTO) {
       /* 遥控 / 机械臂模式：底盘完全交给 yk_rw（dp.c + pid.c），循迹不给输出。
@@ -610,13 +604,26 @@ void IMU_read(void *argument)
 void PID_control(void *argument)
 {
   /* USER CODE BEGIN PID_control */
+  bool was_auto = false;
   /* Infinite loop */
   for(;;)
   {
     /* 只有循迹模式（CAR_AUTO）才由本任务驱动电机；
        其余模式由 yk_rw 控制，这里必须完全让出，连编码器都不读
        （Encoder_GetSpeed 会清零计数器，读了会破坏 dp_du 的差分）。*/
-    if (Radio_Read().mode != CAR_AUTO) {
+    if (!dp_ok || gantry_busy || Radio_Read().mode != CAR_AUTO) {
+      was_auto = false;
+      osDelay(5);
+      continue;
+    }
+
+    float rpm_l1 = Encoder_GetSpeed(MOTOR_L1);
+    float rpm_l2 = Encoder_GetSpeed(MOTOR_L2);
+    float rpm_r1 = Encoder_GetSpeed(MOTOR_R1);
+    float rpm_r2 = Encoder_GetSpeed(MOTOR_R2);
+    if (!was_auto) {
+      was_auto = true;
+      Motor_Brake();
       osDelay(5);
       continue;
     }
@@ -625,19 +632,13 @@ void PID_control(void *argument)
     fabsf(target_rpm[2]) < 0.5f && fabsf(target_rpm[3]) < 0.5f) {
       Motor_Brake();
     } else {
-        // 1. 获取当前实际速度
-        float rpm_l1 = Encoder_GetSpeed(MOTOR_L1);
-        float rpm_l2 = Encoder_GetSpeed(MOTOR_L2);
-        float rpm_r1 = Encoder_GetSpeed(MOTOR_R1);
-        float rpm_r2 = Encoder_GetSpeed(MOTOR_R2);
-
-        // 2. 计算 PID 输出
+        // 计算 PID 输出
         float out_l1 = PID_Calc(&pid_l1, target_rpm[0], rpm_l1);
         float out_l2 = PID_Calc(&pid_l2, target_rpm[1], rpm_l2);
         float out_r1 = PID_Calc(&pid_r1, target_rpm[2], rpm_r1);
         float out_r2 = PID_Calc(&pid_r2, target_rpm[3], rpm_r2);
 
-        // 3. 输出给电机
+        // 输出给电机
         Motor_SetSpeed(MOTOR_L1, out_l1);
         Motor_SetSpeed(MOTOR_L2, out_l2);
         Motor_SetSpeed(MOTOR_R1, out_r1);

@@ -71,85 +71,58 @@ static void sz(uint8_t *p, int z, int n)
     }
 }
 
+#ifndef STM32F103xE
 static void hx(bool fa)
 {
-#ifdef STM32F103xE
-    SERVO_GPIO_Port->BSRR=SERVO_Pin;
-    if(fa==true)
-    {
-        // PA2 发送高电平时释放总线，由外部上拉保证电平。
-        MODIFY_REG(SERVO_GPIO_Port->CRL,GPIO_CRL_MODE2|GPIO_CRL_CNF2,
-                   GPIO_CRL_MODE2|GPIO_CRL_CNF2);
-    }
-    else
-        MODIFY_REG(SERVO_GPIO_Port->CRL,GPIO_CRL_MODE2|GPIO_CRL_CNF2,GPIO_CRL_CNF2_1);
-#else
     GPIO_InitTypeDef g={0};
     g.Pin=SERVO_Pin;
     g.Speed=GPIO_SPEED_FREQ_HIGH;
-    if(fa==true) g.Mode=GPIO_MODE_AF_OD;
+    if(fa) g.Mode=GPIO_MODE_AF_OD;
     else
     {
         g.Mode=GPIO_MODE_INPUT;
         g.Pull=GPIO_PULLUP;
     }
     HAL_GPIO_Init(SERVO_GPIO_Port,&g);
-#endif
 }
+#endif
 
-static bool fs(uint8_t *s, int n, bool js)
+static bool fs(uint8_t *s, int n, bool js, bool manual_motion)
 {
-    bool cg;
     vTaskSuspendAll();
-
-    if(js==false)
+    if(manual_motion && (dj_jt || (dj_wc && !sd_yx())))
     {
-        if(dj_jt==true || (dj_wc==true && sd_yx()==false))
-        {
-            xTaskResumeAll();
-            return false;
-        }
+        xTaskResumeAll();
+        return false;
     }
 
+    bool sent;
 #ifdef STM32F103xE
+    /* PA2 始终为开漏复用。总线空闲后发送，等最后一位完成立即切收。 */
     MODIFY_REG(USART2->CR1,USART_CR1_RE|USART_CR1_RXNEIE,USART_CR1_TE);
     __HAL_UART_CLEAR_OREFLAG(&huart2);
     ck_xr=0;
     ck_dc=0;
     ck_dl=false;
-#endif
+    HAL_Delay(1u);
+    sent=(!manual_motion || sd_yx()) && HAL_UART_Transmit(&huart2,s,(uint16_t)n,8)==HAL_OK;
+
+    uint32_t rx=USART_CR1_RE;
+    if(sent && js) rx|=USART_CR1_RXNEIE;
+    MODIFY_REG(USART2->CR1,USART_CR1_TE|USART_CR1_RXNEIE,rx);
+#else
     hx(true);
-#ifdef STM32F103xE
-    if(HAL_UART_Transmit(&huart2,s,(uint16_t)n,8)==HAL_OK) cg=true;
-    else cg=false;
-#else
-    cg=false;
-    if(HAL_HalfDuplex_EnableTransmitter(&huart2)==HAL_OK)
-    {
-        if(HAL_UART_Transmit(&huart2,s,(uint16_t)n,8)==HAL_OK)
-            cg=true;
-    }
-#endif
+    sent=HAL_HalfDuplex_EnableTransmitter(&huart2)==HAL_OK &&
+         HAL_UART_Transmit(&huart2,s,(uint16_t)n,8)==HAL_OK;
     hx(false);
-
-#ifdef STM32F103xE
-    if(cg==true && js==true)
-        MODIFY_REG(USART2->CR1,USART_CR1_TE|USART_CR1_RXNEIE,USART_CR1_RE|USART_CR1_RXNEIE);
-    else
-        MODIFY_REG(USART2->CR1,USART_CR1_TE|USART_CR1_RXNEIE,USART_CR1_RE);
-#else
-    if(cg==true && js==true)
-    {
-        if(HAL_HalfDuplex_EnableReceiver(&huart2)!=HAL_OK)
-            cg=false;
-    }
+    if(sent && js) sent=HAL_HalfDuplex_EnableReceiver(&huart2)==HAL_OK;
 #endif
 
-    if(cg==true) ck_tj[0]++;
+    if(sent) ck_tj[0]++;
     else ck_tj[1]++;
 
     xTaskResumeAll();
-    return cg;
+    return sent;
 }
 
 static int du_p(const uint8_t *h, int n)
@@ -190,7 +163,7 @@ static int du_m(const uint8_t *h, int n)
 
 static bool bao_ok(const uint8_t *h, int n, const uint8_t *s, const char *ml)
 {
-    if(strcmp(ml,"PULK")==0 || strcmp(ml,"PDST")==0)
+    if(strcmp(ml,"PDST")==0)
     {
         if(n==4 && memcmp(h,"#OK!",4)==0) return true;
         else return false;
@@ -240,7 +213,7 @@ static int cx(int bh, const char *ml, uint8_t *hf, uint32_t sx)
     sz(s+1,bh,3);
     memcpy(s+4,ml,ml_len);
     s[4+ml_len]='!';
-    if(fs(s,(int)(5+ml_len),true)==false)
+    if(fs(s,(int)(5+ml_len),true,false)==false)
         return 0;
 
     if(jl!=NULL) jl->fs=1;
@@ -314,7 +287,13 @@ int du_ms(int bh)
 {
     uint8_t h[CK_CD];
     int n=cx(bh,"PMOD",h,CK_DENG);
-    return du_m(h,n);
+    int mode=du_m(h,n);
+    if(mode<0) {
+        deng(1u);
+        n=cx(bh,"PMOD",h,CK_DENG);
+        mode=du_m(h,n);
+    }
+    return mode;
 }
 
 int du_wz(int bh)
@@ -324,13 +303,71 @@ int du_wz(int bh)
     return du_p(h,n);
 }
 
-bool fa_sl(int bh)
+int du_voltage(int bh)
+{
+    uint8_t reply[CK_CD];
+    int length=cx(bh,"PRTV",reply,25u);
+    for(int i=4;i+3<length;i++) {
+        if(reply[i]!='V') continue;
+        int end=i+1,value=0,whole_digits=0,fraction_digits=0;
+        bool decimal=false;
+        while(end<length-1) {
+            uint8_t ch=reply[end++];
+            if(ch=='.' && !decimal && whole_digits) {
+                decimal=true;
+                continue;
+            }
+            if(ch<'0' || ch>'9' || whole_digits+fraction_digits>=3) return -1;
+            value=value*10+(ch-'0');
+            if(decimal) fraction_digits++;
+            else whole_digits++;
+        }
+        if(decimal ? fraction_digits!=1 : whole_digits==0) return -1;
+        if(!decimal && whole_digits<=2) value*=10;
+        return value>=30 && value<=150 ? value : -1;
+    }
+    return -1;
+}
+
+bool fa_stop(int bh)
 {
     uint8_t hf[CK_CD];
-    if(cx(bh,"PULK",hf,CK_DENG)>0)
-        return true;
-    (void)cx(bh,"PDST",hf,CK_DENG);
-    return false;
+    return cx(bh,"PDST",hf,CK_DENG)>0;
+}
+
+static bool move_frame(int id, int pulse, int duration, bool manual_motion)
+{
+    uint8_t s[]="#000P0000T0000!";
+    sz(s+1,id,3);
+    sz(s+5,pulse,4);
+    sz(s+10,duration,4);
+    return fs(s,(int)(sizeof(s)-1),false,manual_motion);
+}
+
+bool fa_lift(int direction)
+{
+    if(direction!=1 && direction!=-1) return false;
+    return move_frame(dj_pz[DJ_LIFT].bh,1500+(int)lift_speed_p*direction,(int)lift_frame_ms,true);
+}
+
+bool fa_lift_neutral(void)
+{
+    return move_frame(dj_pz[DJ_LIFT].bh,1500,1,false);
+}
+
+bool fa_gantry(CarMode mode,int target,int duration)
+{
+    const DjPz *p=&dj_pz[DJ_GANTRY];
+    if(target<p->xd || target>p->sd || duration<1 || duration>9999) return false;
+    if(!gantry_allowed(mode)) return false;
+    return move_frame(p->bh,target,duration,false);
+}
+
+bool fa_clamp_enable(void)
+{
+    uint8_t frame[]="#000PULR!";
+    sz(frame+1,dj_pz[DJ_CLAMP].bh,3);
+    return fs(frame,(int)(sizeof(frame)-1),false,true);
 }
 
 bool fa_wz(int i, int dq, int wz)
@@ -351,10 +388,7 @@ bool fa_wz(int i, int dq, int wz)
     if(wz!=j->mb && wz!=j->qs) return false;
     if(abs(wz-dq)>bz || abs(wz-j->qs)>bz) return false;
 
-    uint8_t s[]="#000P0000T0300!";
-    sz(s+1,p->bh,3);
-    sz(s+5,wz,4);
-    return fs(s,(int)(sizeof(s)-1),false);
+    return move_frame(p->bh,wz,(int)arm_step_ms[i],true);
 }
 
 void dj_tan(void)

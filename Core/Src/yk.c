@@ -1,4 +1,5 @@
 #include "xc.h"
+#include <stdlib.h>
 #include <string.h>
 
 void Control_CheckLink(CarControl *c, uint32_t sj)
@@ -49,48 +50,29 @@ void Control_Accept(CarControl *c, const RcStick *s, uint32_t sj)
     c->previous_keys=s->keys;
     c->stick=*s;
 
-    if((s->keys & 8)!=0)
-    {
-        if(dj_wc==false) dj_jt=true;
+    dj_jt=(s->keys & 8)!=0;
+    if(dj_jt) {
         c->mode=CAR_STOP;
+        return;
     }
-    else
-    {
-        if(dj_wc==false || dj_jt==true)
-        {
-            c->mode=CAR_STOP;
-        }
-        else
-        {
-            if(k8==true)
-            {
-                if(c->mode==CAR_AUTO) c->mode=CAR_STOP;
-                else
-                {
-                    if(yg(s->x,110)==0 && yg(s->y,110)==0 && yg(s->w,220)==0)
-                        c->mode=CAR_AUTO;
-                }
-            }
-            else if(k4==true)
-            {
-                if(c->mode==CAR_ARM) c->mode=CAR_STOP;
-                else
-                {
-                    if(yg(s->x,110)==0 && yg(s->y,110)==0 && yg(s->w,220)==0 && yg(s->s,110)==0)
-                        c->mode=CAR_ARM;
-                }
-            }
-            else if(k3==true)
-            {
-                if(c->mode==CAR_DRIVE) c->mode=CAR_STOP;
-                else
-                {
-                    if(yg(s->x,110)==0 && yg(s->y,110)==0 && yg(s->w,220)==0)
-                        c->mode=CAR_DRIVE;
-                }
-            }
-        }
+
+    CarMode requested;
+    if(k8) requested=CAR_AUTO;
+    else if(k4) requested=CAR_ARM;
+    else if(k3) requested=CAR_DRIVE;
+    else return;
+
+    if(c->mode==requested) {
+        c->mode=CAR_STOP;
+        return;
     }
+    if(yg(s->x,110)!=0 || yg(s->y,110)!=0 || yg(s->w,220)!=0 ||
+       (requested==CAR_ARM && (!dj_wc || yg(s->s,110)!=0))) {
+        /* 键还按着时允许下一帧在摇杆回中后切换，不积压已松开的按键。 */
+        c->previous_keys=0u;
+        return;
+    }
+    c->mode=requested;
 }
 
 bool yk_js(const CarControl *c, int zb[4])
@@ -105,12 +87,19 @@ bool yk_js(const CarControl *c, int zb[4])
         zb[i]=0;
     }
 
-    if(dj_wc==false || dj_jt==true || c->connected==false || c->mode!=CAR_DRIVE)
+    if(dj_jt || !c->connected || c->mode!=CAR_DRIVE)
         return false;
 
-    x=yg(c->stick.y,110);
-    y=yg(c->stick.x,110);
+    x=yg(c->stick.x,110);
+    y=yg(c->stick.y,110);
     w=yg(c->stick.w,220);
+    /* 平动占主导时，抑制小幅串轴；明显的复合动作仍走原混控。 */
+    int translation=abs(x)>abs(y) ? abs(x) : abs(y);
+    if(translation>=200 && abs(w)<=translation/6) {
+        w=0;
+        if(abs(y)<=abs(x)/6) y=0;
+        else if(abs(x)<=abs(y)/6) x=0;
+    }
     bool hh=(x!=0)+(y!=0)+(w!=0)>1;
 
     z[0]=x-y-w;

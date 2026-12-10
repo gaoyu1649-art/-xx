@@ -3,16 +3,18 @@
 #include <stdlib.h>
 
 #define YQ 1061
+enum { TARGET_RPM_PER_SECOND=360, STARTUP_PWM_ASSIST=8 };
 
 volatile int lun_rpm[4],yk_target_rpm[4];
 volatile int pid_gz;
 volatile bool pid_ting;
 
-static float jf[4];
-static int fang[4],gl[4];
-static uint32_t qd[4],gz[4],fgz[4],tb[4];
+static float jf[4];                   // 四个逻辑轮的积分 PWM 修正
+static int fang[4],gl[4];              // 上次目标旋向和滤波轮速
+static uint32_t qd[4],gz[4],fgz[4],tb[4]; // 起动、堵转、反转、限速计时（ms）
 static CarMode qian_ms=CAR_STOP;
 static int qian_lx;
+static int drive_target_millirpm, drive_direction;
 
 static void lun_du_rpm(uint32_t dt)
 {
@@ -39,9 +41,10 @@ void lun_kh(int zb[4], uint32_t dt)
     }
     qian_ms=CAR_STOP;
     qian_lx=0;
+    drive_target_millirpm=0;
 }
 
-void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
+void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms, int yaw_rpm)
 {
     bool you=false;
     bool hy=false,zx=false,xj=false,huan=false;
@@ -92,7 +95,7 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
 
         if(fx==0 || fx!=fang[i] || huan==true)
         {
-            gl[i]=0;
+            gl[i]=hy && fx!=0 ? rpm : 0;
             tb[i]=0;
         }
         else
@@ -101,18 +104,18 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
         }
 
         int lun_mb=abs(zb[i])*4;
-        if(lx!=0 && lun_mb>0)
+        if(lx!=0 && !hy && lun_mb>0)
         {
             int sj=gl[i]*fx;
             if(sj<0) sj=0;
             int sx;
             int dian=zb[i]*lun_pz[i].df;
-            dp_jb(dian,hy,&sx);
+            dp_jb(dian,false,&sx);
             if(zx==true) sx=ZX_ZB_SX;
 
             int sc=lun_zb[lun_pz[i].sc-1]*lun_pz[i].df*fx;
             int yu=36;
-            if((hy==true || zx==true) && sj<12) yu=56;
+            if(zx && sj<12) yu=56;
             int shang=(sj+yu)*mb/lun_mb;
             if(tb_mb>shang) tb_mb=shang;
 
@@ -135,6 +138,32 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
     }
     if(tb_mb>man+8) tb_mb=man+8;
 
+    if(hy || zx) {
+        int direction=zb[0]>0 ? 1 : -1;
+        if(huan || direction!=drive_direction) drive_target_millirpm=0;
+        drive_direction=direction;
+        if(dt<=80u) {
+            drive_target_millirpm+=(int)(dt*TARGET_RPM_PER_SECOND);
+            int limit=tb_mb*1000;
+            if(drive_target_millirpm>limit) drive_target_millirpm=limit;
+        } else {
+            drive_target_millirpm=0;
+        }
+        tb_mb=drive_target_millirpm/1000;
+    } else {
+        drive_target_millirpm=0;
+    }
+
+    if(hy) {
+        /* 先给航向修正留出轮速，再收横移速度；四轮保持原方向。 */
+        if(tb_mb>STRAFE_MAX_RPM) tb_mb=STRAFE_MAX_RPM;
+        int yaw_limit=tb_mb*3/4;
+        if(yaw_limit>STRAFE_YAW_MAX_RPM) yaw_limit=STRAFE_YAW_MAX_RPM;
+        if(yaw_rpm>yaw_limit) yaw_rpm=yaw_limit;
+        if(yaw_rpm< -yaw_limit) yaw_rpm=-yaw_limit;
+        int room=STRAFE_WHEEL_MAX_RPM-abs(yaw_rpm);
+        if(tb_mb>room) tb_mb=room;
+    }
 
     for(int i=0;i<4;i++)
     {
@@ -146,6 +175,7 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
             yk_target_rpm[i]=zb[i]*4*tb_mb/mb;
         else
             yk_target_rpm[i]=zb[i]*4;
+        if(hy) yk_target_rpm[i]+=(i<2 ? -yaw_rpm : yaw_rpm);
         bc[i]=0;
 
         if(fx==0 || pid_ting==true || huan==true || fx!=fang[i])
@@ -164,11 +194,13 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
                 if(qd[i]<fan_deng) qd[i]=qd[i]+dt;
 
                 int sj=gl[i]*fx;
+                int target=abs(yk_target_rpm[i]);
+                bool stall_check=hy ? target>=16 : abs(zb[i])>=8;
                 bool fan=false;
                 bool bu_dong=false;
                 if(lun_rpm[i]*fx < -25) fan=true;
                 if(lun_js[i]==0) bu_dong=true;
-                if(hy==true && abs(zb[i])>=12 && abs(sj)<=8) bu_dong=true;
+                if(hy && stall_check && sj<=8) bu_dong=true;
 
                 if(qd[i]>=fan_deng && fan==true)
                 {
@@ -177,7 +209,7 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
                 }
                 else fgz[i]=0;
 
-                if(qd[i]>=120u && fan==false && bu_dong==true)
+                if(qd[i]>=120u && !fan && bu_dong && stall_check && sc>=35)
                 {
                     gz[i]=gz[i]+dt;
                     if(gz[i]>=700u){ pid_ting=true; pid_gz=i+1; }
@@ -185,11 +217,20 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
                 else gz[i]=0;
 
                 int sx;
-                int jb=dp_jb(zb[i]*lun_pz[i].df,hy,&sx);
-                if(zx==true)
+                int jb;
+                if(hy)
+                {
+                    jb=dp_strafe_jb(target);
+                    sx=LUN_ZB_SX;
+                }
+                else if(zx)
                 {
                     jb=dp_zx_jb(zb[i]*lun_pz[i].df);
                     sx=ZX_ZB_SX;
+                }
+                else
+                {
+                    jb=dp_jb(zb[i]*lun_pz[i].df,false,&sx);
                 }
 
                 int bc_s=sx-jb;
@@ -200,7 +241,7 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
                 else if(zx==true || xj==true) bc_x=-35;
                 if(bc_x < 1-jb) bc_x=1-jb;
 
-                int wc=abs(yk_target_rpm[i])-sj;
+                int wc=target-sj;
                 bool yx_jf=false;
                 if(sj>8) yx_jf=true;
                 if((hy==true || zx==true) && wc>0) yx_jf=true;
@@ -220,15 +261,27 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
                 uint32_t qd_sx=120u;
                 if(hy==true){
                     qb=8;
-                    qd_sx=220u;
+                    qd_sx=STRAFE_BREAKAWAY_MS;
                 }
                 else if(zx==true){
                     qb=8;
                     qd_sx=180u;
                 }
-                if(lx!=0 && abs(zb[i])>=qb && qd[i]<qd_sx && sj>=0 && sj<12 && wc>=10)
+                if(lx!=0 && (!hy || stall_check) && abs(zb[i])>=qb &&
+                   qd[i]<qd_sx && sj>=0 && sj<12 && wc>=10)
                 {
-                    bc[i]=bc_s;
+                    int assist=hy || zx ? STARTUP_PWM_ASSIST : bc_s;
+                    if(assist>bc_s) assist=bc_s;
+                    if(bc[i]<assist) bc[i]=assist;
+                }
+                if(hy && stall_check && abs(zb[i])<STRAFE_LOW_COMMAND &&
+                   qd[i]<STRAFE_BREAKAWAY_MS && wc>0 && sj<18)
+                {
+                    /* 只补还没起转的轮子，接近低速目标时逐步撤掉辅助。 */
+                    int assist=STRAFE_BREAKAWAY_PWM-jb;
+                    if(sj>8) assist-=(sj-8)/2;
+                    if(assist>bc_s) assist=bc_s;
+                    if(bc[i]<assist) bc[i]=assist;
                 }
             }
         }
@@ -251,16 +304,17 @@ void lun_pid(int zb[4], int bc[4], uint32_t dt, CarMode ms)
    参数前缀 yk_ 是为了不和 comp_PID.h 里的 kp/ki 宏撞名。 */
 static const float yk_kp     = 0.22f;
 static const float yk_ki     = 0.45f;
-static const float yk_kp_hy_q= 0.52f;
-static const float yk_ki_hy_q= 0.85f;
-static const float yk_ki_hy  = 0.85f;
+static const float yk_kp_closed_accel=0.40f;
+static const float yk_kp_closed_decel=0.36f;
+static const float yk_ki_closed_accel=0.72f;
+static const float yk_ki_closed_decel=0.68f;
 
 int pid_bu(float *jf, int wc, uint32_t dt, int xx, int sx, bool fk, bool hy)
 {
     float p,bc,jf_x,k;
 
-    if(hy==true && wc>0)
-        p=yk_kp_hy_q*wc;
+    if(hy==true)
+        p=(wc>0 ? yk_kp_closed_accel : yk_kp_closed_decel)*wc;
     else
         p=yk_kp*wc;
 
@@ -273,8 +327,7 @@ int pid_bu(float *jf, int wc, uint32_t dt, int xx, int sx, bool fk, bool hy)
     k=yk_ki;
     if(hy==true)
     {
-        if(wc<0) k=yk_ki_hy;
-        else k=yk_ki_hy_q;
+        k=wc<0 ? yk_ki_closed_decel : yk_ki_closed_accel;
     }
 
     if(fk==true)

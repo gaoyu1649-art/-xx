@@ -42,6 +42,7 @@ add_executable(${CMAKE_PROJECT_NAME}
         Core/Src/dj.c
         Core/Src/zx.c
         Core/Src/rw.c
+        Core/Src/drive_log.c
         Core/Src/car_radio.c
         Core/Src/bsp_grayscale.c
         Core/Inc/bsp_grayscale.h
