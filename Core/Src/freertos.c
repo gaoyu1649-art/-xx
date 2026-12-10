@@ -32,13 +32,13 @@
 #include "comp_grayscale.h"
 #include "comp_imu.h"
 #include "car_radio.h"
-#include "car_servo.h"
 #include "comp_PID.h"
 #include "bsp_encoder.h"
 #include "bsp_motor.h"
 #include "bsp_imu.h"
 #include "usart.h"
 #include "usart_user.h"
+#include "xc.h"                 /* 遥控 / 底盘 / 机械臂（来自 carrotcup-20261208）*/
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -93,13 +93,6 @@ static   uint16_t rb_still     = 0;      /* 连续"没在转"的拍数 */
 volatile uint8_t  rb_lock_dbg  = 0;      /* 调试：1 = 锁定中 */
 
 /* USER CODE END Variables */
-/* Definitions for Servo */
-osThreadId_t ServoHandle;
-const osThreadAttr_t Servo_attributes = {
-  .name = "Servo",
-  .stack_size = 128 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
-};
 /* Definitions for Gray_State */
 osThreadId_t Gray_StateHandle;
 const osThreadAttr_t Gray_State_attributes = {
@@ -134,7 +127,7 @@ const osThreadAttr_t PID_attributes = {
 
 /* USER CODE END FunctionPrototypes */
 
-void Servo_Control(void *argument);
+void RcTasks_Start(void);   /* rw.c：创建 yk（遥控/底盘）与 dj（机械臂）两个任务 */
 void GrayState_Detect(void *argument);
 void Receive_data(void *argument);
 void IMU_read(void *argument);
@@ -181,10 +174,10 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
-  /* creation of Servo */
-  ServoHandle = osThreadNew(Servo_Control, NULL, &Servo_attributes);
+  /* 遥控 / 底盘 / 机械臂：由 rw.c 的 RcTasks_Start 统一创建（yk_rw + dj_rw）*/
+  RcTasks_Start();
 
-  /* creation of Gray_State */
+  /* creation of Gray_State（循迹）*/
   Gray_StateHandle = osThreadNew(GrayState_Detect, NULL, &Gray_State_attributes);
 
   /* creation of USART_RX */
@@ -204,27 +197,6 @@ void MX_FREERTOS_Init(void) {
   /* add events, ... */
   /* USER CODE END RTOS_EVENTS */
 
-}
-
-/* USER CODE BEGIN Header_Servo_Control */
-/**
-  * @brief  Function implementing the Servo thread.
-  * @param  argument: Not used
-  * @retval None
-  */
-/* USER CODE END Header_Servo_Control */
-void Servo_Control(void *argument)
-{
-  /* USER CODE BEGIN Servo_Control */
-  osDelay(300);
-  Servo_Probe();
-  for (;;) {
-    CarControl car = Radio_Read();
-
-    Servo_Update(&car);
-    osDelay(50);
-  }
-  /* USER CODE END Servo_Control */
 }
 
 /* USER CODE BEGIN Header_GrayState_Detect */
@@ -282,7 +254,9 @@ void GrayState_Detect(void *argument)
     if (system == Done || !imu_ready) {
       vx = vy = omega = 0.0f;
     } else if (car.mode != CAR_AUTO) {
-      Control_Speed(&car, &vx, &vy, &omega);
+      /* 遥控 / 机械臂模式：底盘完全交给 yk_rw（dp.c + pid.c），循迹不给输出。
+         两套底盘 PID 绝不能同时写电机，否则互相抢 PWM。 */
+      vx = vy = omega = 0.0f;
     } else {
 
       State_Judge();
@@ -639,6 +613,14 @@ void PID_control(void *argument)
   /* Infinite loop */
   for(;;)
   {
+    /* 只有循迹模式（CAR_AUTO）才由本任务驱动电机；
+       其余模式由 yk_rw 控制，这里必须完全让出，连编码器都不读
+       （Encoder_GetSpeed 会清零计数器，读了会破坏 dp_du 的差分）。*/
+    if (Radio_Read().mode != CAR_AUTO) {
+      osDelay(5);
+      continue;
+    }
+
     if (fabsf(target_rpm[0]) < 0.5f && fabsf(target_rpm[1]) < 0.5f &&
     fabsf(target_rpm[2]) < 0.5f && fabsf(target_rpm[3]) < 0.5f) {
       Motor_Brake();

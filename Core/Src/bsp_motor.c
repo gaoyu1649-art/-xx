@@ -69,20 +69,36 @@ static void Motor_Out(uint8_t motor_id, float in1, float in2)           // 电�
 
 void Motor_Init(void)         // 初始化
 {
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
-    HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);
-
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_3);
-    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_4);
+    (void)Motor_StartPwm();
 
     Motor_SetSpeed(MOTOR_L1, 0);
     Motor_SetSpeed(MOTOR_L2, 0);
     Motor_SetSpeed(MOTOR_R1, 0);
     Motor_SetSpeed(MOTOR_R2, 0);
+}
+
+bool Motor_StartPwm(void)     // 启动 8 路 PWM，失败返回 false
+{
+    const uint32_t ch[] = {TIM_CHANNEL_1, TIM_CHANNEL_2, TIM_CHANNEL_3, TIM_CHANNEL_4};
+
+    for (unsigned i = 0; i < 4; i++) {
+        Motor_PwmWrite(&htim2, ch[i], 0.0f);
+        Motor_PwmWrite(&htim8, ch[i], 0.0f);
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        if (HAL_TIM_PWM_Start(&htim2, ch[i]) != HAL_OK ||
+            HAL_TIM_PWM_Start(&htim8, ch[i]) != HAL_OK) return false;
+    }
+    return true;
+}
+
+void Motor_WritePwm(uint8_t motor_id, int duty)   // 直通 PWM（遥控底盘层用）
+{
+    if ((motor_id < 1u) || (motor_id > 4u)) return;
+    if (duty >  100) duty =  100;
+    if (duty < -100) duty = -100;
+
+    Motor_Out(motor_id, duty > 0 ? (float)duty : 0.0f, duty < 0 ? (float)(-duty) : 0.0f);
 }
 
 void Motor_Brake(void)

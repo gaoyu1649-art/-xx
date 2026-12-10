@@ -2,6 +2,7 @@
 #define __BSP_MOTOR_H
 
 #include "main.h"
+#include <stdbool.h>
 
 /* ==================== 电机编号 ↔ 物理轮位 ↔ 连接器 ====================
    编号的含义是【连接器号】，不是轮位。宏名里的 L1/L2/R1/R2 是历史遗留标签，
@@ -36,5 +37,10 @@
 void Motor_Brake(void);
 void Motor_Init(void);
 void Motor_SetSpeed(uint8_t motor_id, float speed);
+
+/* 供遥控/底盘层（dp.c）使用的直通 PWM 接口：
+   绕过 k_dir_sign / 死区 / 80% 上限，duty 直接取 -100..+100。 */
+bool Motor_StartPwm(void);
+void Motor_WritePwm(uint8_t motor_id, int duty);
 
 #endif

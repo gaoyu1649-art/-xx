@@ -34,9 +34,15 @@ enable_language(C ASM)
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME}
         Core/Src/rc_rx.c
-        Core/Src/car_control.c
+        Core/Src/yk.c
+        Core/Src/dp.c
+        Core/Src/pid.c
+        Core/Src/pz.c
+        Core/Src/jl.c
+        Core/Src/dj.c
+        Core/Src/zx.c
+        Core/Src/rw.c
         Core/Src/car_radio.c
-        Core/Src/car_servo.c
         Core/Src/bsp_grayscale.c
         Core/Inc/bsp_grayscale.h
         Core/Src/comp_grayscale.c
