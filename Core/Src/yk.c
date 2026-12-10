@@ -109,7 +109,7 @@ bool yk_js(const CarControl *c, int zb[4])
         return false;
 
     x=yg(c->stick.y,110);
-    y=-yg(c->stick.x,110);
+    y=yg(c->stick.x,110);
     w=yg(c->stick.w,220);
     bool hh=(x!=0)+(y!=0)+(w!=0)>1;
 

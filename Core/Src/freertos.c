@@ -39,6 +39,7 @@
 #include "usart.h"
 #include "usart_user.h"
 #include "xc.h"                 /* 遥控 / 底盘 / 机械臂（来自 carrotcup-20261208）*/
+#include "servo_sweep.h"        /* 舵机开环发送测试（SERVO_SWEEP_TEST 控制）*/
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -142,6 +143,9 @@ void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
+#if SERVO_SWEEP_TEST
+  Servo_Sweep_Run();      /* 只发不收的舵机扫描；测完把宏改 0 再烧 */
+#endif
   Motor_Init();
   Encoder_Init();
   Gray_Init();
