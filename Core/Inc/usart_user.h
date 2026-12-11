@@ -11,7 +11,6 @@
 
 extern volatile char receive_message[RX_BUF_SIZE];
 extern volatile char message[RX_BUF_SIZE];
-extern volatile uint8_t vision_confirm;
 
 void UART4_Rx_DMA_Init(void);
 void UART4_IRQHandler(void);

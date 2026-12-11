@@ -62,6 +62,7 @@ extern void xPortSysTickHandler(void);
 /* External variables --------------------------------------------------------*/
 extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart5;
+extern void Servo_USART2_IRQHandler(void);   /* zx.c：舵机总线接收 */
 extern DMA_HandleTypeDef hdma_adc1;
 extern TIM_HandleTypeDef htim4;
 
@@ -196,7 +197,8 @@ void SysTick_Handler(void)
 
 void USART2_IRQHandler(void)
 {
-  HAL_UART_IRQHandler(&huart2);
+  /* 舵机单总线（半双工 115200）由 zx.c 直读寄存器接收，不走 HAL 回调 */
+  Servo_USART2_IRQHandler();
 }
 
 /* 遥控接收：UART5（U10 LoRa 座，PC12/PD2）*/

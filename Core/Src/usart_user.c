@@ -6,11 +6,11 @@
 #include "comp_state.h"
 #include "usart.h"
 #include "usart_user.h"
+#include <stdbool.h>
 
 /* UART4 接收缓冲区（DMA 直接写入，不是 C 字符串，不要用 strlen） */
 volatile char receive_message[RX_BUF_SIZE];
 volatile char message[RX_BUF_SIZE];
-volatile uint8_t vision_confirm   = 0;
 
 /* UART4_RX 的 DMA 句柄（STM32F103 上 UART4_RX = DMA2_Channel3） */
 DMA_HandleTypeDef hdma_uart4_rx;
@@ -70,33 +70,33 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
         return;
     }
 
-    if (Size > 1u) {
+    if (Size >= 3u && receive_message[0] == (char)0xAA
+        && receive_message[Size - 1] == (char)0x0D) {
         switch (receive_message[1]) {
-            case 'n':
-                system = Stop;
+            /* ★ 2026-12-11：视觉只影响【循迹的动作与阶段】，不再改 work 模式。
+               模式（system）现在由遥控按键独占，视觉去改会把模式搅乱。 */
+            case 'n':                       /* 数字 1 → 路口动作 one */
+                track_done = false;
                 motion = one;
                 phase  = phase1;
-                vision_confirm = 1;
                 break;
-            case 'w':
-                system = Active;
+            case 'w':                       /* 数字 2 → 路口动作 two */
+                track_done = false;
                 motion = two;
                 phase  = phase1;
-                vision_confirm = 1;
                 break;
-            case 'h':
-                system = Stop;
+            case 'h':                       /* 数字 3 → 路口动作 three */
+                track_done = false;
                 motion = three;
                 phase  = phase1;
-                vision_confirm = 1;
                 break;
-            case 'e':
-                system = Done;
+            case 'e':                       /* 红灯 / 黄灯 → 终点，进入放物块阶段 */
+                track_done = true;
                 motion = none;
                 phase  = phase2;
                 break;
-            case 'r':
-                system = Active;
+            case 'r':                       /* 绿灯 → 继续循迹 */
+                track_done = false;
                 motion = none;
                 phase  = phase2;
                 break;

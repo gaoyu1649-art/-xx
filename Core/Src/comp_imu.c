@@ -3,8 +3,6 @@
 #include "stm32f1xx_hal.h"
 #include <math.h>
 
-/* ⚠️ 这三个变量在两个任务之间共享：
-     IMU_read 任务写 yaw_angle，GrayState_Detect 任务读它。*/
 volatile float yaw_angle = 0.0f;      // 偏航角（度）
 volatile float yaw_raw = 0.0f;        // 循迹时最初朝向
 volatile float yaw_at_lost = 0.0f;    // 丢失时的角度
@@ -60,7 +58,6 @@ void IMU_Calibrate(void)
     imu_ready = 1;
 }
 
-// 必须在 5ms 周期任务中调用（IMU_read 的 osDelay）
 void IMU_Update(void)
 {
     int16_t gx, gy, gz;
@@ -70,12 +67,12 @@ void IMU_Update(void)
     imu_gy_raw = gy;
     imu_gz_raw = gz;
 
-    /* ---- yaw 轴（陀螺 Z）角速度 ----
+    /* ---- yaw 轴角速度 ----
        换算系数按"实际读回来的量程"决定，不再写死 16.4。 */
     float scale = gyro_lsb_per_dps();
     imu_lsb_dps = scale;
 
-    float real_gz = ((float)gz - gyro_z_offset) / scale;   /* °/s */
+    float real_gz = ((float)gz - gyro_z_offset) / scale;   // °/s
 
     imu_gz_real = real_gz;
 

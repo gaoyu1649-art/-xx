@@ -41,7 +41,9 @@ void MX_UART4_Init(void)
 
   /* USER CODE END UART4_Init 1 */
   huart4.Instance = UART4;
-  huart4.Init.BaudRate = 921600;
+  /* ★ 2026-12-11：视觉组文档明确 115200（原值 921600 是 CubeMX 默认，差 8 倍会全是乱码）
+       UART4 挂在 APB1（36MHz），115200 对应 BRR = 0x138，和已实测可用的 USART2 一致 */
+  huart4.Init.BaudRate = 115200;
   huart4.Init.WordLength = UART_WORDLENGTH_8B;
   huart4.Init.StopBits = UART_STOPBITS_1;
   huart4.Init.Parity = UART_PARITY_NONE;
@@ -208,9 +210,14 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     /**USART2 GPIO Configuration
     PA2     ------> USART2 单线舵机总线
     */
+    /* PA2 用【开漏复用】：单总线上舵机也要驱动同一根线，
+       推挽会与舵机回包/其他从机对顶，开漏则"谁拉低谁说话"，靠上拉回高。
+       配成 INPUT 时外设发送端没接到引脚，DR 写入只体现 tx 计数、线上无电平
+       （2026-12-10 实测根因，舵机因此一直收不到指令）。*/
     GPIO_InitStruct.Pin = GPIO_PIN_2;
-    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
     GPIO_InitStruct.Pull = GPIO_PULLUP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
     /* PA3 不配：新板 USART2 是半双工（HDSEL=1），RX 脚释放，

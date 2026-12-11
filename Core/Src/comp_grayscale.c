@@ -62,23 +62,6 @@ void Gray_BiasReset(void)
 // 旋转角度计算
 float Gray_Omega(void)//判断偏转 + 权重积分
 {
-    /* ---- 6 种支路图样：直接给明确转向，不参与加权平均 ----
-         10010 (0x12) ┐
-         10110 (0x16) ├── 左支路 → 左转
-         10111 (0x17) ┘
-         01001 (0x09) ┐
-         01101 (0x0D) ├── 右支路 → 右转
-         11101 (0x1D) ┘ */
-
-    // if (Gray == 0x12 || Gray == 0x16 || Gray == 0x17) {
-    //     last_error = 0.0f;                    /* 不参与 D 项，避免下一拍假脉冲 */
-    //     return -(GRAY_KP * 4.0f);
-    // }
-    // if (Gray == 0x09 || Gray == 0x0D || Gray == 0x1D) {
-    //     last_error = 0.0f;
-    //     return +(GRAY_KP * 4.0f);
-    // }
-
     // 加权平均计算偏差
     int error_sum = 0;
     int active_count = 0;

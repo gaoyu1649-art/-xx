@@ -69,16 +69,23 @@ void MX_GPIO_Init(void)
   /*Configure GPIO pins : S5_Pin S4_Pin  （新板都在 GPIOC：PC4 / PC5）*/
   GPIO_InitStruct.Pin = S5_Pin|S4_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  /* 灰度模块基本都是开漏输出（黑=拉低，白=高阻）。
-     配 NOPULL 时"白"这一态引脚浮空、读数随机 —— 表现为全白时在
-     0x00 / 0x1F 之间乱跳、小车抽搐着往前走。必须上拉。 */
+  /* ==================== 灰度五路：上拉（浮空默认 = 遇到黑）====================
+     极性：bsp_grayscale.c 里"读到高电平就置位"，而置位 = 黑
+           （全高 = 0x1F = All_Black，全低 = 0x00 = All_White）。
+
+     所以配 PULLUP 之后：
+       - 模块正常：白线输出低 → 读到低 → 该位为 0（白）✓
+       - 模块没插 / 排线松 / 断线 → 引脚被上拉到高 → 五位全置位
+         → Gray = 0x1F = All_Black = "遇到黑"
+
+     即【浮空 = 遇到黑】，不会再在 0x00/0x1F 之间乱跳导致小车抽动。 */
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pins : S3_Pin S2_Pin S1_Pin  （新板都在 GPIOB：PB0 / PB1 / PB2）*/
   GPIO_InitStruct.Pin = S3_Pin|S2_Pin|S1_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;      /* 同上：浮空默认遇到黑 */
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PB12 PB13 PB14 PB15 */
