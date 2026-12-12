@@ -29,6 +29,9 @@ UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 UART_HandleTypeDef huart5;
 
+/* UART4_RX 的 DMA 句柄（STM32F103: UART4_RX = DMA2_Channel3）*/
+DMA_HandleTypeDef hdma_uart4_rx;
+
 /* UART4 init function */
 void MX_UART4_Init(void)
 {
@@ -172,7 +175,33 @@ void HAL_UART_MspInit(UART_HandleTypeDef* uartHandle)
     HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /* USER CODE BEGIN UART4_MspInit 1 */
+    /* ---- UART4 接收 DMA（CubeMX 的 .ioc 里没勾 DMA，手工补在这里）----
+       HAL_UART_Init() 内部会调用本函数，所以不用再在外面单独调一次 Init，
+       顺序天然正确：时钟/GPIO 配完 → DMA 配好并挂到 hdmarx → 使能中断。
+       ⚠️ 必须写在 USER CODE 区里，否则 CubeMX 重新生成代码会覆盖掉。 */
+    __HAL_RCC_DMA2_CLK_ENABLE();        /* ADC1 用 DMA1，DMA2 这里才第一次开 */
 
+    hdma_uart4_rx.Instance                 = DMA2_Channel3;   /* STM32F103: UART4_RX = DMA2_Channel3 */
+    hdma_uart4_rx.Init.Direction           = DMA_PERIPH_TO_MEMORY;
+    hdma_uart4_rx.Init.PeriphInc           = DMA_PINC_DISABLE;
+    hdma_uart4_rx.Init.MemInc              = DMA_MINC_ENABLE;
+    hdma_uart4_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
+    hdma_uart4_rx.Init.MemDataAlignment    = DMA_MDATAALIGN_BYTE;
+    hdma_uart4_rx.Init.Mode                = DMA_NORMAL;
+    hdma_uart4_rx.Init.Priority            = DMA_PRIORITY_HIGH;
+
+    if (HAL_DMA_Init(&hdma_uart4_rx) != HAL_OK) {
+      Error_Handler();
+    }
+    __HAL_LINKDMA(uartHandle, hdmarx, hdma_uart4_rx);
+
+    /* 优先级 6 与 USART2 / UART5 一致：数值 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)，
+       中断里可以安全调用 FreeRTOS 的 FromISR 接口。 */
+    HAL_NVIC_SetPriority(UART4_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(UART4_IRQn);
+
+    HAL_NVIC_SetPriority(DMA2_Channel3_IRQn, 6, 0);
+    HAL_NVIC_EnableIRQ(DMA2_Channel3_IRQn);
   /* USER CODE END UART4_MspInit 1 */
   }
   else if(uartHandle->Instance==USART1)

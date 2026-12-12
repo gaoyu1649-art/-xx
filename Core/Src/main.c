@@ -101,7 +101,6 @@ int main(void)
   MX_TIM3_Init();
   MX_TIM4_Init();
   MX_UART4_Init();
-  UART4_Rx_DMA_Init();      /* UART4 接收 DMA（CubeMX 里没配，手工补齐）*/
   /* MX_USART1_UART_Init();  ← 新板舵机改到 USART2(PA2)，USART1(PB6) 让给 TIM4 编码器 M4 */
   MX_USART2_UART_Init();
   MX_UART5_Init();

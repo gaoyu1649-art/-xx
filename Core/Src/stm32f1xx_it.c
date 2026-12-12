@@ -61,6 +61,8 @@ extern void xPortSysTickHandler(void);
 
 /* External variables --------------------------------------------------------*/
 extern UART_HandleTypeDef huart2;
+extern UART_HandleTypeDef huart4;
+extern DMA_HandleTypeDef hdma_uart4_rx;
 extern UART_HandleTypeDef huart5;
 extern void Servo_USART2_IRQHandler(void);   /* zx.c：舵机总线接收 */
 extern DMA_HandleTypeDef hdma_adc1;
@@ -205,6 +207,17 @@ void USART2_IRQHandler(void)
 void UART5_IRQHandler(void)
 {
   HAL_UART_IRQHandler(&huart5);
+}
+
+/* 视觉接收：UART4（PC10/PC11，DMA2_Channel3）*/
+void UART4_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart4);
+}
+
+void DMA2_Channel3_IRQHandler(void)
+{
+  HAL_DMA_IRQHandler(&hdma_uart4_rx);
 }
 
 /* USER CODE BEGIN 1 */

@@ -34,6 +34,10 @@
 #define MOTOR_R1 3 // 连接器 3 → 物理【左后】
 #define MOTOR_R2 4 // 连接器 4 → 物理【左前】
 
+extern volatile float vx;
+extern volatile float vy;
+extern volatile float omega;
+
 void Motor_Brake(void);
 void Motor_Init(void);
 void Motor_SetSpeed(uint8_t motor_id, float speed);
@@ -41,6 +45,5 @@ void Motor_SetSpeed(uint8_t motor_id, float speed);
 /* 供遥控/底盘层（dp.c）使用的直通 PWM 接口：
    绕过 k_dir_sign / 死区 / 80% 上限，duty 直接取 -100..+100。 */
 bool Motor_StartPwm(void);
-void Motor_WritePwm(uint8_t motor_id, int duty);
 
 #endif

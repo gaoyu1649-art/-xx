@@ -40,6 +40,8 @@ extern UART_HandleTypeDef huart2;
 
 extern UART_HandleTypeDef huart5;
 
+extern DMA_HandleTypeDef hdma_uart4_rx;
+
 /* USER CODE BEGIN Private defines */
 
 /* USER CODE END Private defines */

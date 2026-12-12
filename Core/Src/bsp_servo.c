@@ -78,22 +78,6 @@ static void FormatDecimal(uint8_t *p, int z, int n)
     }
 }
 
-#ifndef STM32F103xE
-static void ServoBus_SetPinMode(bool fa)
-{
-    GPIO_InitTypeDef g={0};
-    g.Pin=SERVO_Pin;
-    g.Speed=GPIO_SPEED_FREQ_HIGH;
-    if(fa) g.Mode=GPIO_MODE_AF_OD;
-    else
-    {
-        g.Mode=GPIO_MODE_INPUT;
-        g.Pull=GPIO_PULLUP;
-    }
-    HAL_GPIO_Init(SERVO_GPIO_Port,&g);
-}
-#endif
-
 static bool ServoBus_Transact(uint8_t *s, int n, bool js, bool manual_motion)
 {
     vTaskSuspendAll();
@@ -113,12 +97,6 @@ static bool ServoBus_Transact(uint8_t *s, int n, bool js, bool manual_motion)
     uint32_t rx=USART_CR1_RE;
     if(sent && js) rx|=USART_CR1_RXNEIE;
     MODIFY_REG(USART2->CR1,USART_CR1_TE|USART_CR1_RXNEIE,rx);
-#else
-    ServoBus_SetPinMode(true);
-    sent=HAL_HalfDuplex_EnableTransmitter(&huart2)==HAL_OK &&
-         HAL_UART_Transmit(&huart2,s,(uint16_t)n,8)==HAL_OK;
-    ServoBus_SetPinMode(false);
-    if(sent && js) sent=HAL_HalfDuplex_EnableReceiver(&huart2)==HAL_OK;
 #endif
 
     if(sent) ck_tj[0]++;
@@ -236,10 +214,6 @@ static int ServoBus_Query(int bh, const char *ml, uint8_t *hf, uint32_t sx)
         uint16_t b=ck_hf[ck_dc];
         ck_dc++;
         z=(uint8_t)b;
-#else
-        if(HAL_UART_Receive(&huart2,&z,1,3)!=HAL_OK)
-            continue;
-        ck_tj[2]++;
 #endif
 
         if(jl!=NULL)
@@ -353,12 +327,6 @@ static bool Servo_SendMoveFrame(int id, int pulse, int duration, bool manual_mot
 bool Servo_RawMove(int id, int pulse, int duration)
 {
     return Servo_SendMoveFrame(id,pulse,duration,false);
-}
-
-bool Lift_Drive(int direction)
-{
-    if(direction!=1 && direction!=-1) return false;
-    return Servo_SendMoveFrame(g_servo_params[SERVO_LIFT].servo_id,1500+(int)lift_speed_p*direction,(int)lift_frame_s,true);
 }
 
 bool Lift_Stop(void)

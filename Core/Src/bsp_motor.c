@@ -10,6 +10,9 @@
 
 // 索引 = motor_id：1 = 右后  2 = 右前  3 = 左后  4 = 左前
 static const int8_t k_dir_sign[5] = { 0, +1, +1, -1, -1 };
+volatile float vx                     = 0.0f;
+volatile float vy                     = 0.0f;
+volatile float omega                  = 0;
 
 static void Motor_PwmWrite(TIM_HandleTypeDef *htim, uint32_t ch, float duty)    // 底层：给某一路通道写占空比
 {
@@ -68,17 +71,12 @@ bool Motor_StartPwm(void)     // 启动 8 路 PWM，失败返回 false
     return true;
 }
 
-void Motor_WritePwm(uint8_t motor_id, int duty)   // 直通 PWM（遥控底盘层用）
-{
-    if ((motor_id < 1u) || (motor_id > 4u)) return;
-    if (duty >  100) duty =  100;
-    if (duty < -100) duty = -100;
-
-    Motor_Out(motor_id, duty > 0 ? (float)duty : 0.0f, duty < 0 ? (float)(-duty) : 0.0f);
-}
-
 void Motor_Brake(void)
 {
+    vx = 0.0f;
+    vy = 0.0f;
+    omega = 0.0f;
+
     Motor_Out(MOTOR_L1, 100.0f, 100.0f);
     Motor_Out(MOTOR_L2, 100.0f, 100.0f);
     Motor_Out(MOTOR_R1, 100.0f, 100.0f);

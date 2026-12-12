@@ -2,7 +2,6 @@
 #include "spi.h"
 #include "main.h"
 
-#define ACC_X_LSB       0x02u
 #define ACC_SOFTRESET   0x0Fu
 #define ACC_PMU_RANGE   0x10u
 #define ACC_PMU_LPW     0x11u
@@ -10,7 +9,6 @@
 #define GYR_RANGE       0x0Fu
 #define GYR_BW          0x10u
 #define GYR_LPM1        0x11u   /* 电源模式：0x00=正常，0x80=suspend */
-#define GYR_SOFTRESET   0x14u
 #define RESET_CMD       0xB6u
 
 /* BMI055 加速度计量程编码：0x03=±2g，0x05=±4g，0x08=±8g，0x0C=±16g */
@@ -21,7 +19,7 @@
    之前按 BMI055 手册写 0x04 当成 ±2000，实际是 ±125 →
    灵敏度 262 LSB/dps，却按 16.4 换算，yaw 被放大 16 倍。
    这里改成写 0x00（真正的 ±2000），灵敏度 16.384 LSB/dps。 */
-#define GYR_RANGE_2000DPS    0x00u
+#define GYR_RANGE_500DPS     0x02u   /* 2 = ±500dps → 65.5 LSB/dps，噪声比 ±2000 低 4 倍 */
 
 /* 写完量程后回读的值，调试器里 watch：
      imu_gyr_range_reg 应该是 0x04（±2000 dps）。
@@ -79,7 +77,7 @@ void IMU_Init(void)
        去掉它，直接配置寄存器。 */
     gyr_write(GYR_LPM1, 0x00);            /* 正常模式（0x80 = suspend）*/
     HAL_Delay(5);
-    gyr_write(GYR_RANGE, GYR_RANGE_2000DPS);
+    gyr_write(GYR_RANGE, GYR_RANGE_500DPS);
     HAL_Delay(5);
     gyr_write(GYR_BW, 0x02);
     HAL_Delay(10);
@@ -109,21 +107,6 @@ void IMU_ReadGyro(int16_t *gx, int16_t *gy, int16_t *gz)
     *gx = (int16_t)((rx_buf[2] << 8) | rx_buf[1]);
     *gy = (int16_t)((rx_buf[4] << 8) | rx_buf[3]);
     *gz = (int16_t)((rx_buf[6] << 8) | rx_buf[5]);
-}
-
-/* ---------------- 加速度计读数（无 dummy，数据从 rx[1] 开始）---------------- */
-void IMU_ReadAccel(int16_t *ax, int16_t *ay, int16_t *az)
-{
-    uint8_t tx_buf[7] = { (uint8_t)(ACC_X_LSB | 0x80u), 0, 0, 0, 0, 0, 0 };
-    uint8_t rx_buf[7];
-
-    HAL_GPIO_WritePin(IMU_CS_ACC_GPIO_Port, IMU_CS_ACC_Pin, GPIO_PIN_RESET);
-    HAL_SPI_TransmitReceive(&hspi1, tx_buf, rx_buf, 7, 100);
-    HAL_GPIO_WritePin(IMU_CS_ACC_GPIO_Port, IMU_CS_ACC_Pin, GPIO_PIN_SET);
-
-    *ax = (int16_t)((rx_buf[2] << 8) | rx_buf[1]);
-    *ay = (int16_t)((rx_buf[4] << 8) | rx_buf[3]);
-    *az = (int16_t)((rx_buf[6] << 8) | rx_buf[5]);
 }
 //
 // Created by Lenovo on 2026/11/18.

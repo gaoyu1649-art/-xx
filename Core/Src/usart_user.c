@@ -1,115 +1,187 @@
-//
-// Created by Lenovo on 2026/11/2.
-//
 #include <string.h>
+#include <stdbool.h>
 #include "main.h"
 #include "comp_state.h"
 #include "usart.h"
 #include "usart_user.h"
-#include <stdbool.h>
+#include "Remote_Control.h"
 
-/* UART4 接收缓冲区（DMA 直接写入，不是 C 字符串，不要用 strlen） */
-volatile char receive_message[RX_BUF_SIZE];
-volatile char message[RX_BUF_SIZE];
+volatile char     vision_message[RX_BUF_SIZE];
+volatile uint16_t vision_len;
 
-/* UART4_RX 的 DMA 句柄（STM32F103 上 UART4_RX = DMA2_Channel3） */
-DMA_HandleTypeDef hdma_uart4_rx;
+volatile char     RC_message[RX_BUF_SIZE];
+volatile uint16_t RC_len;
+volatile uint8_t  RC_ready;
 
-/* ==================== UART4 接收 DMA 初始化 ====================
-   CubeMX 生成的 HAL_UART_MspInit 里只配了时钟和 PC10/PC11，
-   没有 DMA 也没有 NVIC，所以 HAL_UARTEx_ReceiveToIdle_DMA 会直接失败。
-   这里手工补齐：DMA2_Channel3 + UART4_IRQn + DMA2_Channel3_IRQn。
+/* ==========================================================================
+ * UART5 组帧状态（只在 UART5 中断里用，与 UART4 完全无关）
+ * ========================================================================== */
 
-   注意：必须在 MX_UART4_Init() 之后调用（HAL_UART_Init 会重置句柄）。 */
-void UART4_Rx_DMA_Init(void)
+static uint8_t rc_rx_frame[RC_FRAME_MAX];   /* 组帧缓冲 */
+static uint8_t rc_rx_used;                  /* 已缓存字节数 */
+uint8_t RC_rx_byte;                         /* HAL 单字节接收目标（Receive_data 重启时要用）*/
+
+/* UART5 出错标志：中断里只置 1，重启放到 Receive_data 任务里做 */
+volatile uint8_t RC_rx_err;
+
+/* CRC8：poly 0x07，覆盖 LEN + CMD + DATA */
+static uint8_t rc_crc8(const uint8_t *bytes, unsigned length)
 {
-    /* ---- DMA2 时钟（ADC1 用的是 DMA1，DMA2 之前没开过）---- */
-    __HAL_RCC_DMA2_CLK_ENABLE();
-
-    /* ---- DMA 通道配置：外设 → 内存，单次传输 ---- */
-    hdma_uart4_rx.Instance                 = DMA2_Channel3;
-    hdma_uart4_rx.Init.Direction           = DMA_PERIPH_TO_MEMORY;
-    hdma_uart4_rx.Init.PeriphInc           = DMA_PINC_DISABLE;
-    hdma_uart4_rx.Init.MemInc              = DMA_MINC_ENABLE;
-    hdma_uart4_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
-    hdma_uart4_rx.Init.MemDataAlignment    = DMA_MDATAALIGN_BYTE;
-    hdma_uart4_rx.Init.Mode                = DMA_NORMAL;
-    hdma_uart4_rx.Init.Priority            = DMA_PRIORITY_HIGH;
-
-    if (HAL_DMA_Init(&hdma_uart4_rx) != HAL_OK) {
-        Error_Handler();
+    uint8_t crc = 0;
+    for (unsigned i = 0; i < length; i++) {
+        crc ^= bytes[i];
+        for (unsigned bit = 0; bit < 8; bit++) {
+            if (crc & 0x80u) crc = (uint8_t)((crc << 1) ^ RC_CRC_POLY);
+            else             crc = (uint8_t)(crc << 1);
+        }
     }
-
-    /* 把 DMA 句柄挂到 huart4 的接收方向 */
-    __HAL_LINKDMA(&huart4, hdmarx, hdma_uart4_rx);
-
-    /* ---- NVIC ----
-       优先级 6 与 USART2 一致：数值 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)，
-       中断里可以安全调用 FreeRTOS 的 FromISR 接口。 */
-    HAL_NVIC_SetPriority(UART4_IRQn, 6, 0);
-    HAL_NVIC_EnableIRQ(UART4_IRQn);
-
-    HAL_NVIC_SetPriority(DMA2_Channel3_IRQn, 6, 0);
-    HAL_NVIC_EnableIRQ(DMA2_Channel3_IRQn);
+    return crc;
 }
 
-void UART4_IRQHandler(void)
+void USART_RC_FrameReset(void)
 {
-    HAL_UART_IRQHandler(&huart4);
+    rc_rx_used = 0;
 }
 
-void DMA2_Channel3_IRQHandler(void)
+/* 丢掉最前面 n 个字节，剩下的往前挪（逐字节重新找帧头）*/
+static void rc_rx_discard(uint8_t n)
 {
-    HAL_DMA_IRQHandler(&hdma_uart4_rx);
+    if (n >= rc_rx_used) { rc_rx_used = 0; return; }
+    rc_rx_used = (uint8_t)(rc_rx_used - n);
+    memmove(rc_rx_frame, rc_rx_frame + n, rc_rx_used);
 }
 
-// 中断回调
+/* ==================== 逐字节喂进组帧状态机 ====================
+   只有通过全部校验的帧才会整帧抄进 RC_message；
+   任何一处不合规都逐字节丢弃重同步，绝不把半帧交给上层。 */
+static void rc_rx_byte_in(uint8_t byte)
+{
+    if (rc_rx_used >= RC_FRAME_MAX) rc_rx_used = 0;
+    rc_rx_frame[rc_rx_used++] = byte;
+
+    for (;;) {
+        if (rc_rx_used == 0u) break;
+
+        /* ---- 帧头必须是 AA 55 ---- */
+        if (rc_rx_frame[0] != (uint8_t)RC_HDR0 ||
+            (rc_rx_used >= 2u && rc_rx_frame[1] != (uint8_t)RC_HDR1)) {
+            rc_rx_discard(1);
+            continue;
+        }
+        if (rc_rx_used < 3u) break;                    /* 长度字节还没收到 */
+
+        /* ---- 长度合法性 ---- */
+        uint8_t len = rc_rx_frame[2];
+        if (len > RC_MAX_DATA) { rc_rx_discard(1); continue; }
+
+        uint8_t total = (uint8_t)(5u + len);
+        if (rc_rx_used < total) break;                 /* 半帧，等后续字节 */
+
+        /* ---- CRC 校验 ---- */
+        if (rc_crc8(rc_rx_frame + 2, (unsigned)len + 2u) != rc_rx_frame[total - 1u]) {
+            rc_rx_discard(1);                          /* 逐字节重同步 */
+            continue;
+        }
+
+        /* ---- 合法帧：整帧存进 RC_message ---- */
+        memcpy((void *)RC_message, rc_rx_frame, total);
+        RC_len   = total;
+        RC_ready = 1u;
+        rc_rx_used = 0u;
+        break;
+    }
+}
+
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
-    if (huart != &huart4) {
-        return;
-    }
+    /* 只处理 UART4（视觉）；遥控 / 机械臂模式下忽略，避免干扰 */
+    if (huart != &huart4 || model != Gray_Scale) return;
 
-    if (Size >= 3u && receive_message[0] == (char)0xAA
-        && receive_message[Size - 1] == (char)0x0D) {
-        switch (receive_message[1]) {
-            /* ★ 2026-12-11：视觉只影响【循迹的动作与阶段】，不再改 work 模式。
-               模式（system）现在由遥控按键独占，视觉去改会把模式搅乱。 */
-            case 'n':                       /* 数字 1 → 路口动作 one */
-                track_done = false;
-                motion = one;
+    // 校验长度/首尾字节
+    if (Size >= 3u && Size <= RX_BUF_SIZE &&
+        vision_message[0] == (char)0xAA &&
+        vision_message[Size - 1u] == (char)0x0D) {
+
+        vision_len = Size;
+
+        switch (vision_message[1]) {
+            case 'n':                       /* 路口左转 */
+                motion = Left;
                 phase  = phase1;
                 break;
-            case 'w':                       /* 数字 2 → 路口动作 two */
-                track_done = false;
-                motion = two;
+            case 'w':                       /* 路口直行 */
+                motion = Straight;
                 phase  = phase1;
                 break;
-            case 'h':                       /* 数字 3 → 路口动作 three */
-                track_done = false;
-                motion = three;
+            case 'h':                       /* 路口右转 */
+                motion = Right;
                 phase  = phase1;
                 break;
-            case 'e':                       /* 红灯 / 黄灯 → 终点，进入放物块阶段 */
-                track_done = true;
-                motion = none;
-                phase  = phase2;
+            case 'e':                       /* 红灯 / 黄灯 → 终点 */
+                motion = Stop;
+                system = Inactive;
                 break;
             case 'r':                       /* 绿灯 → 继续循迹 */
-                track_done = false;
-                motion = none;
-                phase  = phase2;
+                motion = None;
+                system = Active;
                 break;
             default:
                 break;
         }
     }
 
-    // 清掉残留字节
-    for (uint16_t i = 0; i < RX_BUF_SIZE; i++) {
-        receive_message[i] = 0;
+    // 清残留
+    for (uint16_t i = 0; i < RX_BUF_SIZE; i++) vision_message[i] = 0;
+}
+
+/* ==========================================================================
+ * UART5：遥控（单字节中断）
+ * ========================================================================== */
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart != &huart5) return;
+
+    /* 注意：中断里只做"组帧 + 校验 + 存一帧"，不做业务解析 */
+    rc_rx_byte_in(RC_rx_byte);
+    g_rc_status.rx_bytes++;
+
+    (void)HAL_UART_Receive_IT(&huart5, &RC_rx_byte, 1);
+}
+
+/* ==========================================================================
+ * 错误回调：两路各写各的，互不引用对方变量
+ * ========================================================================== */
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == &huart4) {
+        /* 视觉：出错必须重挂 DMA，否则视觉永久静默 */
+        __HAL_UART_CLEAR_OREFLAG(&huart4);
+        for (uint16_t i = 0; i < RX_BUF_SIZE; i++) vision_message[i] = 0;
+        (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t *)vision_message, RX_BUF_SIZE);
+        return;
     }
 
-    // 重新接收
-    (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t *)receive_message, RX_BUF_SIZE);
+    if (huart == &huart5) {
+        /* 遥控：中断里【只置标志】，不在中断上下文调 HAL_UART_AbortReceive
+           （它是阻塞式、不保证 ISR 安全，卡住会让 UART5 永久收不到数据）。
+           真正的"丢残帧 + 重启接收"由 Receive_data 任务做。 */
+        RC_rx_err = 1u;
+        g_rc_status.errors++;
+        return;
+    }
+}
+
+/* ==========================================================================
+ * 启动
+ * ========================================================================== */
+
+void USART_User_Start(void)
+{
+    USART_RC_FrameReset();
+    RC_len   = 0u;
+    RC_ready = 0u;
+
+    (void)HAL_UART_Receive_IT(&huart5, &RC_rx_byte, 1);
 }

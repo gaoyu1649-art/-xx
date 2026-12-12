@@ -22,7 +22,6 @@
 #include "task.h"
 #include "main.h"
 #include "cmsis_os.h"
-#include "tim.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <math.h>
@@ -48,22 +47,29 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define SEARCH_OMEGA_MIN  0.5f    // 刚确认丢线时的转向量
-#define SEARCH_OMEGA_K    0.15f   // 每拍增量
 #define WHITE_DEBOUNCE    4       // 搜索进入防抖
-#define SEARCH_OMEGA_MAX  2.5f
+#define SEARCH_OMEGA      2.5f
 #define K_Y               0.08f   // 横移速度随拐弯幅度改变
 #define SEARCH_MAX_TICKS  400     // 最大搜索时间
 #define FIND_CONFIRM      4       // 搜索确认防抖
 #define SPEED_SCALE       2.0f    // 全向速度统一放大倍数：vx / vy / omega 一起按同比例缩放。
 
-/* ---- 环岛识别 ----
-   同一个方向累计旋转超过 RB_TURN_DEG 度 → 判定进了环岛。
-   在 Chassis_control 里取走标记并把 system 切成 Done（停车等指令）。
-   反向折半的作用：压掉直道上左右微摆攒出来的假转角。 */
-#define RB_TURN_DEG       370.0f   /* 同向累计转角阈值（度）*/
-#define RB_FLIP_TICKS      250u    /* 触发后 omega 反转持续拍数：400 × 5ms = 2s */
+/* ★ phase1（路口正常行驶）朝 yaw_raw 修正航向的比例控制 */
+#define PHASE1_OMEGA       1.0f   // 转向限幅（和路口动作的 omega = ±2.0 一致）
+#define PHASE1_YAW_DEAD    15.0f   // 航向死区（度）：误差小于它就直行，防止来回抖
+
+/* ★ phase2（终点）：先原地转 PLACE_TURN_DEG 度，转到位后再请求放物块 */
+#define PLACE_TURN_DEG       180.0f // 要转的角度
+#define PLACE_OMEGA          1.0f   // 原地转向限幅
+#define PLACE_YAW_TOL        5.0f   // 到位容差（度）
+#define PLACE_TURN_MAX_TICKS 800    // 转向超时，防陀螺漂移卡死
+
+// 环岛识别：同一个方向累计旋转超过 RB_TURN_DEG 度判定进了环岛
+#define RB_TURN_DEG        405.0f  // 同向累计转角阈值
+#define RB_FLIP_TICKS      150u    /* 触发后 omega 反转持续拍数：400 × 5ms = 2s */
 #define RB_LPF             0.08f   /* 角速度低通系数：滤掉循迹左右摆动，只留弧线的同向分量 */
+#define RB_RATE_MIN        0.05f   /* 角速度门限（°/拍 ≈ 10°/s）：低于此当噪声，不参与判定 */
+#define RB_REVERSE_TOL     80.0f   /* 反向累计超过 80° → 认定不是环岛，重新武装 */
 #define RB_STILL_EPS       0.01f   /* 每拍转角小于这个值算"没在转"（约 2°/s）*/
 #define RB_STILL_TICKS     60u     /* 连续 60 拍（300ms）没在转 → 已离开弧线，解锁 */
 /* USER CODE END PD */
@@ -75,12 +81,15 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-volatile uint8_t  roundabout   = 0;      /* 1 = 识别到环岛，等 Chassis_control 取走 */
+volatile uint8_t  roundabout   = 0;      /* 1 = 识别到环岛 */
 static   float    rb_yaw_prev  = 0.0f;   /* 上一拍 yaw */
 static   float    rb_net       = 0.0f;   /* 同向累计转角（带符号）*/
 static   float    rb_rate      = 0.0f;   /* 低通后的角速度（°/拍）*/
+static   int8_t   rb_dir       = 0;      /* 锁定的旋转方向：+1/-1，0=未锁定 */
+static   float    rb_rev       = 0.0f;   /* 反向累计（绝对值，不抵扣 rb_net）*/
 static   uint8_t  rb_lock      = 0;      /* 1 = 已触发，等离开弧线才解锁（防同一环岛重复触发）*/
 static   uint16_t rb_still     = 0;      /* 连续"没在转"的拍数 */
+volatile int Arm_ready = 0;                  // 上电初始化只跑一次
 
 /* USER CODE END Variables */
 /* Definitions for Chassis_control（循迹 + 遥控底盘统一任务）*/
@@ -124,41 +133,12 @@ const osThreadAttr_t Servo_attributes = {
 /* USER CODE BEGIN FunctionPrototypes */
 
 /* USER CODE END FunctionPrototypes */
-
 void Chassis_control(void *argument);
 void Receive_data(void *argument);
 void IMU_read(void *argument);
 void PID_control(void *argument);
 void Servo_Control(void *argument);
-
-void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
-
-/**
-  * @brief  FreeRTOS initialization
-  * @param  None
-  * @retval None
-  */
-/* ==================== FreeRTOS 钩子 ==================== */
-/**
- * @brief 任务栈溢出钩子（configCHECK_FOR_STACK_OVERFLOW = 2 时被调用）
- * @note  在这里打断点，看 pcTaskName 就知道是哪个任务的栈不够。
- */
-void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
-{
-  (void)xTask;
-  (void)pcTaskName;
-  taskDISABLE_INTERRUPTS();
-  for (;;) { }        /* ← 断点打这一行 */
-}
-
-/**
- * @brief 堆分配失败钩子
- */
-void vApplicationMallocFailedHook(void)
-{
-  taskDISABLE_INTERRUPTS();
-  for (;;) { }        /* ← 断点打这一行 */
-}
+void MX_FREERTOS_Init(void);
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
   Gray_Init();
@@ -166,12 +146,10 @@ void MX_FREERTOS_Init(void) {
   PID_Init(&pid_l2);
   PID_Init(&pid_r1);
   PID_Init(&pid_r2);
-  Motor_Init();       /* 启动 TIM8 / TIM2 两路 PWM 并置 0 速度 */
-  Encoder_Init();     /* 启动 TIM1/TIM3/TIM5/TIM4 四个编码器 */
-  Motor_Brake();      /* 上电先刹住 */
-  /* ⚠️ 不要在这里调 Arm_Init()：它内部有 DelayMs→osDelay→vTaskDelay，
-     调度器没启动时 pxCurrentTCB = NULL → uxListRemove(NULL) → BusFault。
-     上电初始化由 Servo_Control 任务里的 Arm_Init() 负责（它前面有 osDelay(350)）。 */
+  Motor_Init();
+  Encoder_Init();
+  Motor_Brake();
+
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -230,11 +208,8 @@ void MX_FREERTOS_Init(void) {
 void Chassis_control(void *argument)
 {
   /* USER CODE BEGIN Chassis_control */
-  float vx            = 0.0f;
-  float vy            = 0.0f;
-  float omega         = 0;
-  int stop_cnt        = 2000;              // 停车限时，防止视觉模块失效
-  int motion_cnt      = 200;               // 路口动作强制执行时间
+  int motion_cnt               = 100;      // 路口转向动作持续时间（5ms/拍）
+  int stop_cnt                 = 1000;     // 路口等视觉指令的超时（5ms/拍 → 10 秒）
   static uint16_t rb_flip      = 0;        // 环岛反转剩余拍数，0 = 不反转
   static float last_omega      = 0.0f;
   static float search_dir      = 1.0f;
@@ -247,58 +222,56 @@ void Chassis_control(void *argument)
   static uint8_t wait_cnt      = 0;        // 延迟判定
   static int8_t corner_dir     = 0;        // 直角方向：+1=右 -1=左
   volatile uint8_t searching   = 0;
-  System_t prev_system = Active;
+  Model_t prev_model = Gray_Scale;
 
   for(;;)
   {
-    if (imu_ready) {
-      if (system == Chassis_Control) {
-        Remote_Control_Drive(&vx, &vy, &omega);       // 遥控控制
-      } else if (system == Active){
+    if (imu_ready && model == Gray_Scale && system == Active) {
 
-        // 循迹初始化
-        if (system == Active && prev_system != Active) {
-          Gray_Init();
-          IMU_Init();
-          searching = search_done
-          = find_cnt = white_cnt
-          = search_cnt = 0;
-          wait_cnt     = 0;
-          corner_dir   = 0;
-          search_hint  = 0;
+      // 循迹初始化
+      if (prev_model != Gray_Scale) {
+        Gray_Init();
+        searching = search_done
+        = find_cnt = white_cnt
+        = search_cnt = 0;
+        wait_cnt     = 0;
+        corner_dir   = 0;
+        search_hint  = 0;
+        search_force = 0;
+        stop_cnt     = 1000;
+        yaw_raw = last_omega = 0.0f;
+        phase  = phase0;
+        motion = Straight;
+        motion_cnt = 100;
+      }
+
+      State_Judge();
+
+      if (gray_state == Normal || gray_state == Middle) {
+        if (search_done) {
+          searching   = 0;
           search_force = 0;
-          yaw_raw = last_omega = 0.0f;
-          phase = phase0;
+          search_done = 0;
+          search_hint  = 0;             /* ★ 线已稳定找回：丢掉残留的直角提示 */
+          find_cnt    = 0;
+        } else if (find_cnt < FIND_CONFIRM) {
+          find_cnt++;
         }
-        prev_system = system;
-
-        State_Judge();
-
-        if (state == Normal || state == Middle) {
-          if (search_done) {
-            searching   = 0;
-            search_force = 0;
-            search_done = 0;
-            find_cnt    = 0;
-          } else if (find_cnt < FIND_CONFIRM) {
-            find_cnt++;
-          }
-        } else {
-          find_cnt = 0;
+      } else {
+        find_cnt = 0;
         }
-        if (!search_done && find_cnt >= FIND_CONFIRM) {
-          searching = 0;
-          search_force = 0;
-          find_cnt  = 0;
-        }
+      if (!search_done && find_cnt >= FIND_CONFIRM) {
+        searching = 0;
+        search_force = 0;
+        search_hint  = 0;              /* ★ 同上：连续 4 拍压在线上，直角提示作废 */
+        find_cnt  = 0;
+      }
 
-        if (state == Normal) {
-          white_cnt = 0;
-          stop_cnt = 1000;
-          omega = Gray_Omega();
-          /* ---- 这 13 种图样统一保持上一拍转向，不采用本帧的加权结果 ----
-
-           本帧没有任何方向信息（error 恒为 0）：
+      if (gray_state == Normal) {
+        white_cnt = 0;
+        omega = Gray_Omega();
+          /*  这 13 种图样统一保持上一拍转向，不采用本帧的加权结果
+           没有任何方向信息
              10001 (0x11)
              01010 (0x0A)
              11011 (0x1B)
@@ -308,113 +281,108 @@ void Chassis_control(void *argument)
              10010 (0x12)  10110 (0x16)  10111 (0x17)
              01001 (0x09)  01101 (0x0D)  11101 (0x1D)
            隔一个压线
-             10100 (0x14)  error = +1.5   （原来会右转）
-             00101 (0x05)  error = -1.5   （原来会左转） */
-          if (Gray == 0x11 || Gray == 0x0A || Gray == 0x1B ||
-              Gray == 0x0E || Gray == 0x15 ||
-              Gray == 0x12 || Gray == 0x16 || Gray == 0x17 ||
-              Gray == 0x09 || Gray == 0x0D || Gray == 0x1D ||
-              Gray == 0x14 || Gray == 0x05) {
-            omega = last_omega;
+             10100 (0x14)  error = +1.5
+             00101 (0x05)  error = -1.5 */
+        if (Gray == 0x11 || Gray == 0x0A || Gray == 0x1B
+          ||Gray == 0x0E || Gray == 0x15 ||Gray == 0x12
+          || Gray == 0x16 || Gray == 0x17 ||Gray == 0x09
+          || Gray == 0x0D || Gray == 0x1D ||Gray == 0x14 || Gray == 0x05) {
+          omega = last_omega;
           }
           vx = 0.1f;
           vy = omega * K_Y;
-          if (Gray != 0x00) {
-            last_omega = omega;
-          }
-        } else if (state == Middle) {
-          Gray_BiasReset();            // 中线清空积分
-          white_cnt = 0;
-          vx = 0.1f;
-          omega = 0.0f;
-          vy = 0.0f;
-          last_omega = 0.0f;
-        } else if (state == All_White) {
+
+        if (Gray != 0x00) {
+          last_omega = omega;
+        }
+      } else if (gray_state == Middle) {
+        Gray_BiasReset();            // 中线清空积分
+        white_cnt = 0;
+        vx = 0.1f;
+        omega = 0.0f;
+        vy = 0.0f;
+        last_omega = 0.0f;
+      } else if (gray_state == All_White) {
           // 防抖
-          if (white_cnt < WHITE_DEBOUNCE) {
-            white_cnt++;
-            omega = last_omega;
+        if (white_cnt < WHITE_DEBOUNCE) {
+          white_cnt++;
+          omega = last_omega;
+          vx    = 0.1f;
+          vy    = 0.0f;
+        } else if (!searching ||
+        (fabsf(yaw_angle - yaw_at_lost) <= 360.0f && search_cnt < SEARCH_MAX_TICKS)) {
+            // 丢线保护
+          if (!searching) {
+            searching   = 1;
+            search_cnt  = 0;
+            if (search_hint != 0) {
+              // 直角判定指定方向，强制旋转
+              search_dir   = (float)search_hint;
+              search_hint  = 0;
+              search_force = 1;
+            } else {
+              search_dir  = (last_omega >  2.0f) ?  1.0f :
+                            (last_omega < -2.0f) ? -1.0f : 1.0f;
+            }
+            yaw_at_lost = yaw_angle;
+          }
+          if (!search_force && fabsf(last_omega) <= 2.0f) {
+            omega = 0.0f;
             vx    = 0.1f;
             vy    = 0.0f;
-          } else if (!searching ||
-                   (fabsf(yaw_angle - yaw_at_lost) <= 360.0f && search_cnt < SEARCH_MAX_TICKS)) {
-            // 丢线保护
-            if (!searching) {
-              searching   = 1;
-              search_cnt  = 0;
-              if (search_hint != 0) {
-                // 直角判定指定方向，强制旋转
-                search_dir   = (float)search_hint;
-                search_hint  = 0;
-                search_force = 1;
-              } else {
-                search_dir  = (last_omega >  0.05f) ?  1.0f :
-                            (last_omega < -0.05f) ? -1.0f : 1.0f;
-                }
-              yaw_at_lost = yaw_angle;
-            }
-            if (!search_force && fabsf(last_omega) <= 0.1f) {
-              omega = 0.0f;
-              vx    = 0.1f;
-              vy    = 0.0f;
-            } else {
-                float w = SEARCH_OMEGA_MIN + (float)search_cnt * SEARCH_OMEGA_K;
-                if (w > SEARCH_OMEGA_MAX) w = SEARCH_OMEGA_MAX;
-                omega = w * search_dir;
-                vx    = 0.1f;
-                vy    = omega * K_Y;
-              }
-            search_cnt++;
           } else {
-            vx    = 0.0f;
-            omega = 0.0f;
-            vy    = 0.0f;
-            search_done  = 1;
-            search_force = 0;
-            PID_reset(&pid_l1); PID_reset(&pid_l2);
-            PID_reset(&pid_r1); PID_reset(&pid_r2);
+            omega   = (search_dir > 0) ? SEARCH_OMEGA : -SEARCH_OMEGA;
+            vx      = 0.1f;
+            vy      = omega * K_Y;
           }
-        } else if (state == All_Black) {
-
-          // 五路全黑，不同阶段执行不同动作
-          if (phase == phase0) {                 //停车识别路线
-            motion = Stop;
-            yaw_raw = yaw_angle;
-            white_cnt = 0;
-            omega = 0.0f;
-            vx = 0.0f;
-            vy = 0.0f;
-            Motor_Brake();
-            if (stop_cnt <= 0) {                 //超时还未收到指令直接走
-              motion = none;
-              phase = phase1;
-              omega = 0.0f;
-              vx = 0.1f;
-              vy = 0.0f;
-            }
-          }else if (phase == phase1) {                 //路口正常行驶
-            float dd = yaw_raw - yaw_angle;
-            if (dd >  180.0f) dd -= 360.0f;
-            if (dd < -180.0f) dd += 360.0f;
-            // 遇到黑块朝向初始方向
-            search_hint = (dd > 0.0f) ? -1 : 1;
-          }else if (phase == phase2) {                 // 终点放置物块
-            yaw_raw = yaw_angle;
-            track_done = true;               /* 立刻结束循迹，车停住 */
-            arm_place_request = true;  /* 请求：龙门抬起 + 夹爪松开（Servo_Control 执行）*/
-            white_cnt = 0;
-            omega = 0.0f;
-            vx    = 0.0f;
-            vy    = 0.0f;
-            Motor_Brake();
-          }
+          search_cnt++;
         } else {
-          white_cnt = 0;
-          omega = 0.0f;
-          vx = 0.0f;
-          vy = 0.0f;
+          search_done  = 1;
+          search_force = 0;
           Motor_Brake();
         }
+      } else if (gray_state == All_Black) {
+        stop_cnt = 1000;
+        // 五路全黑，不同阶段执行不同动作
+        if (phase == phase0) {                        //停车识别路线
+          motion    = Stop;
+          yaw_raw   = yaw_angle;
+          white_cnt = 0;
+          Motor_Brake();
+          HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t*)vision_message, sizeof(vision_message));
+        }else if (phase == phase1) {                  // 路口正常行驶：朝 yaw_raw 修正航向
+          float dd = yaw_raw - yaw_angle;
+          if (dd >  180.0f) dd -= 360.0f;
+          if (dd < -180.0f) dd += 360.0f;
+          vx = 0.1f;                                  // 边走边修正
+          vy = 0.0f;
+
+          if (dd > PHASE1_YAW_DEAD || dd < -PHASE1_YAW_DEAD) {
+            /* 航向误差 → 转向量。
+               dd > 0 → 往负方向转，dd < 0 → 往正方向转（和 Turn_around 一致）。
+               ⚠️ 实车如果越修越偏，把这两个符号同时取反。 */
+            omega = (dd > 0.0f) ? -PHASE1_OMEGA : PHASE1_OMEGA;
+          } else {
+            omega = 0.0f;
+            vx = 0.1f;
+            vy = 0.0f;
+          }
+
+          /* 丢线时按这个方向找线 */
+          search_hint = (dd > 0.0f) ? -1 : 1;
+        }else if (phase == phase2) {                 // 终点：先原地转 180°，再放物块
+          white_cnt   = 0;
+          search_hint = 0;                           /* 终点不做搜索 */
+          system = Inactive;
+
+          if (motion != Turn_around) {
+            yaw_raw = yaw_angle + PLACE_TURN_DEG;
+            motion  = Turn_around;
+            motion_cnt = PLACE_TURN_MAX_TICKS;        /* 转向超时 4 秒（动作块会倒数）*/
+          }
+        }
+      }
+
         //直角判定：11100(0x1C)=右  00111(0x07)=左，继续前进
         if (Gray == 0x1C || Gray == 0x07) {
           corner_dir = (Gray == 0x1C) ? 1 : -1;
@@ -434,61 +402,90 @@ void Chassis_control(void *argument)
             corner_dir = 0;
           }
         }
+    }
+
+    // 路口动作
+    if (motion == Left) {
+      if (motion_cnt > 0) motion_cnt--;
+      omega = -2.0f;
+      vx = 0.1f;
+      vy = 0.0f;
+    }else if (motion == Straight) {
+      if (motion_cnt > 0) motion_cnt--;
+      omega = 0.0f;
+      vx = 0.1f;
+      vy = 0.0f;
+    }else if (motion == Right) {
+      if (motion_cnt > 0) motion_cnt--;
+        omega = 2.0f;
+        vx = 0.1f;
+        vy = 0.0f;
+    }else if (motion == Stop) {
+      Motor_Brake();
+      if (stop_cnt > 0) stop_cnt--;
+      system = Inactive;
+      if (stop_cnt <= 0) {                       //超时未收到指令直接走
+        motion = None;
+        phase = phase1;
+        system = Active;
+        omega = 0.0f;
+        vx = 0.1f;
+        vy = 0.0f;
+      }
+    }else if (motion == Turn_around) {
+
+      float dd = yaw_raw - yaw_angle;
+      if (dd >  180.0f) dd -= 360.0f;
+      if (dd < -180.0f) dd += 360.0f;
+
+      if (motion_cnt > 0) motion_cnt--;          /* motion_cnt 当超时计时用 */
+
+      if (fabsf(dd) <= PLACE_YAW_TOL || motion_cnt <= 0) {
+        /* 转到位，或超时（陀螺漂移 / 堵转）→ 停车并请求放物块 */
+        Motor_Brake();
+        arm_place_request = true;                /* 龙门抬起 + 夹爪松开 */
+        motion = None;
+        motion_cnt = 100;   /* ★ 提前到位时也要复位，否则会拖长下一次转向动作 */
+      } else {
+        omega = (dd > 0.0f) ? -PLACE_OMEGA : PLACE_OMEGA;
+        vx    = 0.0f;                            /* 原地转，不前进 */
+        vy    = 0.0f;
       }
     }
-      // 路口动作
-      if (motion != none) {
-        if (motion == one) {
-          if (motion_cnt > 0) {
-            omega = -2.0f;
-            vx = 0.1f;
-            vy = 0.0f;
-            motion_cnt--;
-          }
-        }else if (motion == two) {
-          if (motion_cnt > 0) {
-            omega = 0.0f;
-            vx = 0.1f;
-            vy = 0.0f;
-            motion_cnt--;
-          }
-        }else if (motion == three) {
-          if (motion_cnt > 0) {
-            omega = 2.0f;
-            vx = 0.1f;
-            vy = 0.0f;
-            motion_cnt--;
-          }
-        }
-      }
-      if (!motion_cnt) {
-        motion_cnt=200;
-        motion = none;
-      }
-      if (motion == Stop) {
-        stop_cnt--;   /* 起点等待计时：只有 phase0 才递减，5 秒后自动前进 */
-      }
 
-      if (roundabout) {
-        roundabout = 0;                     /* 取走标记，同一个环岛只处理一次 */
-        rb_flip    = RB_FLIP_TICKS;         /* 启动 N 秒反转 */
+    if (motion_cnt <= 0) {
+      motion_cnt = 100;
+      motion = None;
+    }
+    if (stop_cnt <= 0) {
+      motion = None;
+      stop_cnt = 1000;
+    }
+
+    // 环岛动作
+    if (roundabout) {
+      roundabout = 0;                     /* 取走标记，同一个环岛只处理一次 */
+      rb_flip    = RB_FLIP_TICKS;         /* 启动 N 秒反转 */
+    }
+    if (rb_flip) {
+      rb_flip--;
+      if (gray_state == Normal || gray_state == Middle) {
+        omega = 0;
+        vx    = 0.1f;
+        vy    = 0;
+        phase = phase2;
       }
-      if (rb_flip) {
-        rb_flip--;
-        if (state == Normal || state == Middle) {
-          omega = 0;
-          vx    = 0.1f;
-          vy    = 0;
-        }
-      }
+    }
 
-    float rpm[4];
-    Chassis_decode(vx * SPEED_SCALE, vy * SPEED_SCALE, omega * SPEED_SCALE, rpm);
+    if (model != Chassis_Control) {
+      float rpm[4];
+      Chassis_decode(vx * SPEED_SCALE, vy * SPEED_SCALE, omega * SPEED_SCALE, rpm);
 
-    taskENTER_CRITICAL();
-    for (unsigned i = 0; i < 4; i++) target_rpm[i] = rpm[i];
-    taskEXIT_CRITICAL();
-
+      taskENTER_CRITICAL();
+      for (unsigned i = 0; i < 4; i++) target_rpm[i] = rpm[i];
+      taskEXIT_CRITICAL();
+    }
+    prev_model = model;
     osDelay(5);
   }
   /* USER CODE END Chassis_control */
@@ -503,14 +500,25 @@ void Chassis_control(void *argument)
 /* USER CODE END Header_Receive_data */
 void Receive_data(void *argument)
 {
-  HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t*)receive_message, sizeof(receive_message));
   /* USER CODE BEGIN Receive_data */
   Remote_Control_Start();
   for (;;) {
-    Remote_Control_Poll();
 
-    if (huart4.RxState == HAL_UART_STATE_READY) {                // DMA停了就重启
-      HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t *)receive_message, RX_BUF_SIZE);
+    if (imu_ready && Arm_ready) {
+      RC_Judge();                     // 收帧 → 解包 → 控底盘/机械臂
+
+      if (huart4.RxState == HAL_UART_STATE_READY) {                // DMA停了就重启
+        HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t *)vision_message, RX_BUF_SIZE);
+      }
+
+      if (RC_rx_err) {
+        RC_rx_err = 0u;
+        USART_RC_FrameReset();                       /* 丢掉半帧，从头组帧 */
+        (void)HAL_UART_AbortReceive(&huart5);        /* 把 RxState 强制拉回 READY */
+      }
+      if (huart5.RxState == HAL_UART_STATE_READY) {  /* 接收没挂上就补挂 */
+        (void)HAL_UART_Receive_IT(&huart5, &RC_rx_byte, 1);
+      }
     }
     osDelay(2);
   }
@@ -543,24 +551,40 @@ void IMU_read(void *argument)
 
       /* ★ 只有"看得到线"的时候才累计：
          全白(0x00) = 正在 search 兜圈找线，那时的旋转不是车身走出来的；
-         全黑(0x1F) = 路口/黑块，也不算环岛弧。
-         不加这道门，search 转 2.4 秒就能攒出 350° 触发假环岛。 */
+         全黑(0x1F) = 路口/黑块，也不算环岛弧。 */
       uint8_t on_line = (Gray != 0x00 && Gray != 0x1F);
 
       if (rb_lock == 0u) {
         if (on_line) {
-          /* ---- 武装中且在线：低通后累计 ---- */
-          /* ★ 低通滤掉循迹左右摆动，只留弧线的同向分量。
-             之前用"反向折半"，一正一负的抖动每次都把累计值打半折，永远涨不上去。 */
-          rb_rate += (d - rb_rate) * RB_LPF;
-          rb_net  += rb_rate;
+          rb_rate += (d - rb_rate) * RB_LPF;     /* 低通：滤掉循迹左右摆动 */
+
+          /* ★ 门限：太小的转动是噪声，不参与判定 */
+          if (fabsf(rb_rate) >= RB_RATE_MIN) {
+            int8_t sgn = (rb_rate > 0.0f) ? 1 : -1;
+
+            if (rb_dir == 0) rb_dir = sgn;      /* 首次有效转动 → 锁定方向 */
+
+            if (sgn == rb_dir) {
+              rb_net += fabsf(rb_rate);         /* 同向：累加 */
+              rb_rev  = 0.0f;                   /* 一同向就把反向计数清掉 */
+            } else {
+              rb_rev += fabsf(rb_rate);         /* 反向：单独记，不抵扣 rb_net */
+            }
+          }
         }
 
-        if (fabsf(rb_net) >= RB_TURN_DEG) {
-          roundabout  = 1u;
+        /* ★ 只在锁定方向上累加（不用 fabsf：来回摆不会两边都攒）*/
+        if (rb_net >= RB_TURN_DEG) {
+          roundabout = 1u;
           rb_net   = 0.0f;
-          rb_lock  = 1u;          /* ★ 锁住：同一个环岛不会再触发 */
+          rb_rev   = 0.0f;
+          rb_dir   = 0;
+          rb_lock  = 1u;          /* 锁住：同一个环岛不会再触发 */
           rb_still = 0;
+        } else if (rb_rev >= RB_REVERSE_TOL) {
+          rb_net = 0.0f;          /* 反向太多 → 不是环岛，重新武装 */
+          rb_rev = 0.0f;
+          rb_dir = 0;
         }
       } else {
         /* ---- 已触发：等车真的不转了（离开弧线）才解锁 ---- */
@@ -575,9 +599,12 @@ void IMU_read(void *argument)
           rb_still    = 0;
           rb_net      = 0.0f;
           rb_rate     = 0.0f;
+          rb_dir      = 0;
+          rb_rev      = 0.0f;
         }
       }
     }
+
     osDelay(5);
   }
   /* USER CODE END IMU_read */
@@ -596,7 +623,7 @@ void PID_control(void *argument)
   /* Infinite loop */
   for(;;)
   {
-    if (system == Arm_Control) {
+    if (model == Arm_Control && imu_ready) {          // 控制机械臂期间不调用PID
       Motor_Brake();
       osDelay(5);
     } else {
@@ -622,9 +649,6 @@ void PID_control(void *argument)
         Motor_SetSpeed(MOTOR_R2, out_r2);
       }
     }
-
-
-
     osDelay(5);
   }
   /* USER CODE END PID_control */
@@ -635,23 +659,28 @@ void Servo_Control(void *argument)
   /* USER CODE BEGIN Servo_Control */
   static bool gantry_folded = false;   /* false = 放开(1500)，true = 收起(2450) */
   static bool clamp_closed  = false;   /* false = 放松(1000)，true = 加紧(2200) */
-  bool boot_done = false;                  /* 上电初始化只跑一次 */
+  static uint32_t last_refresh_ms = 0; /* 上次读回真实位置的时刻 */
 
   for (;;) {
-    /* ---- ⓪ 上电初始化（只跑一次，约 2.5 秒）----
-       设三个舵机的模式 + 下发初始位置 + 读回校准 axis_cmd[]。
-       ⚠️ 必须等调度器起来之后再做，所以放在这里而不是 MX_FREERTOS_Init。 */
-    if (!boot_done) {
-      osDelay(350);                    /* 等舵机上电稳定 */
+
+    if (!Arm_ready) {                      // 等舵机自己的"上电自启动"结束
+      /* ⚠️ 舵机内部有启动位置（协议 #000PCSD!，默认 1500）：
+             上电后它【自己】会转到 1500，不需要 MCU 发指令。
+             如果这期间我们在发运动帧，两边会互相打断 →
+             表现为"龙门和夹爪一起动、一卡一卡、夹爪到不了目标"。
+             实测 350ms 远远不够，必须等它走完。 */
+      osDelay(2500);
       Arm_Init();
-      boot_done = true;
+      Arm_ready = 1;
       continue;
     }
 
     /* ---- ① 切到循迹：强制收起龙门 ---- */
     if (arm_force_fold_request) {
       arm_force_fold_request = 0;
+      servo_busy = true;                       /* 阻塞动作开始：摇杆增量暂停 */
       Arm_Gantry_Switch(gantry_down_position);
+      servo_busy = false;
       gantry_folded = true;
     }
 
@@ -659,32 +688,37 @@ void Servo_Control(void *argument)
     if (arm_toggle_gantry_request) {
       arm_toggle_gantry_request = 0;
       gantry_folded = !gantry_folded;
+      servo_busy = true;
       Arm_Gantry_Switch(gantry_folded ? gantry_down_position : gantry_up_position);
+      servo_busy = false;
     }
 
     /* ---- ③ 夹爪 加紧 ⇄ 放松（bit3）---- */
     if (arm_toggle_clamp_request) {
       arm_toggle_clamp_request = 0;
       clamp_closed = !clamp_closed;
+      servo_busy = true;
       Arm_Clamp_Switch(clamp_closed ? clamp_close_position : clamp_open_position);
+      servo_busy = false;
     }
 
     /* ---- ④ 终点放物块：龙门抬起 + 夹爪松开 ---- */
     if (arm_place_request) {
       arm_place_request = 0;
+      servo_busy = true;
       Arm_Gantry_Switch(gantry_up_position);
-      Arm_Clamp_Switch (clamp_release_position);
+      Arm_Clamp_Switch (clamp_open_position);
+      servo_busy = false;
       gantry_folded = false;
       clamp_closed  = false;
     }
 
-    /* ---- ⑥ 摇杆手动控制 ---- */
-    Arm_RefreshStick();                /* 本拍摇杆快照（只读一次）*/
-    CarControl c = Radio_Read();
-    if (c.mode == CAR_ARM && c.connected) {
-      Arm_Gantry();
-      Arm_Clamp();
-      Arm_Lift();
+    /* ---- ⑤ 空闲时读回真实位置 + 把 P 夹进机械极限 ----
+       摇杆是增量累加，久了一定会漂；定期用真实位置重设软件目标。
+       每 500ms 一次，只在"手已松开 + 没有阻塞动作"时才真的读总线。 */
+    if ((uint32_t)(HAL_GetTick() - last_refresh_ms) >= 500u) {
+      last_refresh_ms = HAL_GetTick();
+      Arm_RefreshPosition();
     }
 
     osDelay(15);

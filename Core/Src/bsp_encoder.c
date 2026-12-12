@@ -32,26 +32,6 @@ void Encoder_Init(void)
 #define ENC_CPR        1061.0f    /* 轮子转一圈的脉冲数 */
 #define ENC_SAMPLE_S   0.005f     /* 采样周期（秒）= PID_control 的 osDelay */
 
-bool Encoder_StartCounters(void)      /* 遥控底盘层（dp.c）用的启动入口 */
-{
-    if (HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL) != HAL_OK) return false;
-    if (HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL) != HAL_OK) return false;
-    if (HAL_TIM_Encoder_Start(&htim5, TIM_CHANNEL_ALL) != HAL_OK) return false;
-    if (HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL) != HAL_OK) return false;
-    return true;
-}
-
-uint16_t Encoder_ReadCount(uint8_t motor_id)    /* 只读不清零，供调用方自行差分 */
-{
-    switch (motor_id) {
-        case 1: return (uint16_t)__HAL_TIM_GET_COUNTER(&htim1);
-        case 2: return (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-        case 3: return (uint16_t)__HAL_TIM_GET_COUNTER(&htim5);
-        case 4: return (uint16_t)__HAL_TIM_GET_COUNTER(&htim4);
-        default: return 0;
-    }
-}
-
 /**
  * @brief 读取速度并清零，返回 RPM
  * 必须在固定周期（5ms）调用一次！

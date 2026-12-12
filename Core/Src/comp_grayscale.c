@@ -26,8 +26,8 @@ void Gray_Init(void)
     gray_bias  = 0.0f;
     last_state = Normal;
     st_cnt = 0;
-    state = Normal;
-    motion = none;
+    gray_state = Normal;
+    motion = None;
 }
 
 // 状态判断
@@ -49,7 +49,7 @@ void State_Judge(void) {
     }
 
     if (st_cnt >= CONFIRM) {          // 连续 N 拍一致才真正切换
-        state = last_state;
+        gray_state = last_state;
     }
 }
 

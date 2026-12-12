@@ -14,11 +14,12 @@ typedef enum {
 } gray_t;
 
 typedef enum {
-    none,
-    one,
-    two,
-    three,
-    Stop
+    None,
+    Left,
+    Straight,
+    Right,
+    Stop,
+    Turn_around
 } Motion_t;
 
 typedef enum {
@@ -30,24 +31,24 @@ typedef enum {
 typedef enum {
     Active,
     Inactive,
-    Chassis_Control,
-    Arm_Control
 } System_t;
 
+typedef enum {
+    Chassis_Control,
+    Arm_Control,
+    Gray_Scale
+}Model_t;
 
-extern volatile gray_t state;
-extern volatile Motion_t  motion;
-extern volatile Phase_t phase;
-/* ==================== system 的语义（2026-12-11 重构）====================
-   system 现在只表示【工作模式】，由遥控按键切换：
-     Active           = 循迹
-     Chassis_Control  = 遥控
-     Arm_Control      = 机械臂
-     Inactive         = 未激活（丢线 / 停用）
-   ⚠️ 循迹的"运行态"用 track_done 表示，不再借用 system。
-   ⚠️ Stop 现在属于 Motion_t（路口停止动作），不要再赋给 system。 */
+typedef enum {
+    connected,
+    disconnected,
+}RC_t;
+
+extern volatile gray_t   gray_state;
+extern volatile Motion_t motion;
+extern volatile Phase_t  phase;
 extern volatile System_t system;
-
-extern volatile bool track_done;   /* 1 = 循迹已完成（终点放置物块后置位）*/
+extern volatile RC_t     RC_state;
+extern volatile Model_t  model;
 
 #endif //CARROTCUP_COMP_STATE_H
