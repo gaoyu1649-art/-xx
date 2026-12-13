@@ -19,7 +19,8 @@ typedef enum {
     Straight,
     Right,
     Stop,
-    Turn_around
+    Turn_around,
+    Backward,
 } Motion_t;
 
 typedef enum {

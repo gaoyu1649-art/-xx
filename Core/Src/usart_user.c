@@ -8,15 +8,9 @@
 
 volatile char     vision_message[RX_BUF_SIZE];
 volatile uint16_t vision_len;
-
 volatile char     RC_message[RX_BUF_SIZE];
 volatile uint16_t RC_len;
 volatile uint8_t  RC_ready;
-
-/* ==========================================================================
- * UART5 组帧状态（只在 UART5 中断里用，与 UART4 完全无关）
- * ========================================================================== */
-
 static uint8_t rc_rx_frame[RC_FRAME_MAX];   /* 组帧缓冲 */
 static uint8_t rc_rx_used;                  /* 已缓存字节数 */
 uint8_t RC_rx_byte;                         /* HAL 单字节接收目标（Receive_data 重启时要用）*/
@@ -132,6 +126,8 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 
     // 清残留
     for (uint16_t i = 0; i < RX_BUF_SIZE; i++) vision_message[i] = 0;
+
+    HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t*)vision_message, sizeof(vision_message));
 }
 
 /* ==========================================================================
@@ -142,16 +138,12 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart != &huart5) return;
 
-    /* 注意：中断里只做"组帧 + 校验 + 存一帧"，不做业务解析 */
+    // 中断里只做"组帧 + 校验 + 存一帧"，不做业务解析
     rc_rx_byte_in(RC_rx_byte);
     g_rc_status.rx_bytes++;
 
     (void)HAL_UART_Receive_IT(&huart5, &RC_rx_byte, 1);
 }
-
-/* ==========================================================================
- * 错误回调：两路各写各的，互不引用对方变量
- * ========================================================================== */
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
@@ -164,9 +156,6 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     }
 
     if (huart == &huart5) {
-        /* 遥控：中断里【只置标志】，不在中断上下文调 HAL_UART_AbortReceive
-           （它是阻塞式、不保证 ISR 安全，卡住会让 UART5 永久收不到数据）。
-           真正的"丢残帧 + 重启接收"由 Receive_data 任务做。 */
         RC_rx_err = 1u;
         g_rc_status.errors++;
         return;
