@@ -17,17 +17,18 @@ static float last_error = 0.0f;
 static float gray_bias  = 0.0f;   // 两侧积分：>0 偏右 <0 偏左
 volatile uint8_t Gray;
 static gray_t last_state = Normal;
-static uint8_t st_cnt = 0;
+static uint8_t gray_cnt = 0;
 
 // 初始化
 void Gray_Init(void)
 {
     last_error = 0.0f;
     gray_bias  = 0.0f;
-    last_state = Normal;
-    st_cnt = 0;
+    gray_cnt = 0;
+
     gray_state = Normal;
-    motion = None;
+    last_state = Normal;
+    motion     = None;
 }
 
 // 状态判断
@@ -43,12 +44,12 @@ void State_Judge(void) {
 
     if (raw_state != last_state) {
         last_state = raw_state;
-        st_cnt = 1;
-    } else if (st_cnt < CONFIRM) {
-        st_cnt++;
+        gray_cnt = 1;
+    } else if (gray_cnt < CONFIRM) {
+        gray_cnt++;
     }
 
-    if (st_cnt >= CONFIRM) {          // 连续 N 拍一致才真正切换
+    if (gray_cnt >= CONFIRM) {          // 连续 N 拍一致才真正切换
         gray_state = last_state;
     }
 }

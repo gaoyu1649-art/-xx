@@ -47,16 +47,16 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define WHITE_DEBOUNCE    4       // 搜索进入防抖
+#define WHITE_DEBOUNCE    4       // 确认丢线防抖
 #define SEARCH_OMEGA      2.5f
 #define K_Y               0.08f   // 横移速度随拐弯幅度改变
 #define SEARCH_MAX_TICKS  400     // 最大搜索时间
-#define FIND_CONFIRM      4       // 搜索确认防抖
+#define FIND_CONFIRM      4       // 确认回轨防抖
 #define SPEED_SCALE       2.0f    // 全向速度统一放大倍数：vx / vy / omega 一起按同比例缩放。
 
 /* ★ phase1（路口正常行驶）朝 yaw_raw 修正航向的比例控制 */
-#define PHASE1_OMEGA       1.0f   // 转向限幅（和路口动作的 omega = ±2.0 一致）
-#define PHASE1_YAW_DEAD    15.0f   // 航向死区（度）：误差小于它就直行，防止来回抖
+#define PHASE1_OMEGA       1.0f   // 转向限幅
+#define PHASE1_YAW_DEAD    15.0f   // 误差小于它就直行，防止来回抖
 
 /* ★ phase2（终点）：先原地转 PLACE_TURN_DEG 度，再倒车，再放物块 */
 #define PLACE_TURN_DEG       180.0f // 要转的角度
@@ -86,7 +86,7 @@ static   float    rb_net       = 0.0f;   /* 同向累计转角（带符号）*/
 static   float    rb_rate      = 0.0f;   /* 低通后的角速度（°/拍）*/
 static   int8_t   rb_dir       = 0;      /* 锁定的旋转方向：+1/-1，0=未锁定 */
 static   uint8_t  rb_lock      = 0;      /* 1 = 已触发；由 Chassis_control 在"强制直行结束"时清零 */
-volatile int Arm_ready = 0;                  // 上电初始化只跑一次
+volatile int Arm_ready = 0;              // 上电初始化只跑一次
 volatile int final_check = 0;
 
 /* USER CODE END Variables */
@@ -241,16 +241,15 @@ void Chassis_control(void *argument)
         search_force = 0;
         stop_cnt     = 1000;
         motion_cnt = 100;
-        yaw_angle = 0.0f;
-        rb_yaw_prev = 0.0f;
+        yaw_angle =  rb_yaw_prev = 0.0f;
         yaw_raw = last_omega = 0.0f;
-        hold_check = 0;
-        hold_cnt   = 100;
-
-        /* ---- 环岛 / 终点残留 ---- */
-        roundabout  = 0;             /* 环岛触发标志 */
-        rb_flip     = 0;             /* 环岛反转剩余拍数 */
-        final_check = 0;             /* 放物块只结算一次 */
+        hold_check = 0;              // 未武装（等 0x14/0x05 出现才置 1）
+        hold_cnt   = 100;            // 保向窗口 100 拍 = 0.5 秒
+        final_check = 0;             // 终点确认
+        roundabout  = 0;             // 环岛触发标志
+        rb_flip     = 0;             // 环岛强制直行拍数
+        rb_lock = rb_dir  = 0;
+        rb_net  = rb_rate = 0.0f;
 
         phase  = phase0;
         motion = Straight;
@@ -321,7 +320,6 @@ void Chassis_control(void *argument)
           }
         }
 
-
         if (Gray != 0x00) {
           last_omega = omega;
         }
@@ -347,10 +345,12 @@ void Chassis_control(void *argument)
             searching   = 1;
             search_cnt  = 0;
             if (search_hint != 0) {
+
               /* 直角判定指定方向，强制旋转 */
               search_dir   = (float)search_hint;
               search_hint  = 0;
               search_force = 1;
+
             } else {
               search_dir  = (last_omega >  2.0f) ?  1.0f :
                             (last_omega < -2.0f) ? -1.0f : 1.0f;
@@ -374,6 +374,7 @@ void Chassis_control(void *argument)
         }
       } else if (gray_state == All_Black) {
         stop_cnt = 1000;
+
         // 五路全黑，不同阶段执行不同动作
         if (phase == phase0) {                        //停车识别路线
           motion    = Stop;
@@ -397,15 +398,14 @@ void Chassis_control(void *argument)
           }
         }else if (phase == phase2) {                 // 终点：转 180° → 倒车 → 放物块
           white_cnt   = 0;
-          search_hint = 0;                           /* 终点不做搜索 */
+          search_hint = 0;                           // 终点不做搜索
+          corner_dir  = 0;
           system = Inactive;
 
-          /* Turn_around / Backward 期间不要重新定目标，
-             否则每一拍都会把 yaw_raw 拉到"当前位置 + 180°"，永远转不到位 */
           if (motion != Turn_around && motion != Backward) {
             yaw_raw    = yaw_angle + PLACE_TURN_DEG;
             motion     = Turn_around;
-            motion_cnt = PLACE_TURN_MAX_TICKS;       /* ★ 转向超时 4 秒（必须设，否则只转 0.5 秒）*/
+            motion_cnt = PLACE_TURN_MAX_TICKS;       // 超时保护
           }
         }
       }
@@ -416,13 +416,12 @@ void Chassis_control(void *argument)
           vx = 0.1f;
           omega = 0.0f;
           vy = 0.0f;
-          if (wait_cnt == 0) wait_cnt = 100;         /* 100 拍 = 0.5 秒窗口 */
+          if (wait_cnt == 0) wait_cnt = 100;         // 延迟判定窗口
         }
 
         if (wait_cnt) {
           wait_cnt --;
           if (Gray == 0x00) {
-            /* ★ 延迟判定：窗口内看到全白才确认这是直角，记下方向 */
             search_hint = (corner_dir > 0) ? 1 : -1;
           }
           if (wait_cnt <= 0) {
@@ -434,24 +433,11 @@ void Chassis_control(void *argument)
 
     // 路口动作
     if (motion != None) {
-      if (motion_cnt > 0) motion_cnt--;
-      system = Inactive;
-      if (motion == Left) {
-        omega = -2.0f;
-        vx = 0.1f;
-        vy = 0.0f;
-      }else if (motion == Straight) {
-        omega = 0.0f;
-        vx = 0.1f;
-        vy = 0.0f;
-      }else if (motion == Right) {
-        omega = 2.0f;
-        vx = 0.1f;
-        vy = 0.0f;
-      }else if (motion == Stop) {
-        if (stop_cnt > 0) stop_cnt--;
+      system = Inactive;             // 动作期间不走循迹
+      if (motion == Stop) {
         Motor_Brake();
-        if (stop_cnt <= 0) {                       //超时未收到指令直接走
+        if (stop_cnt > 0) stop_cnt--;
+        else {                       // 超时未收到指令直接走
           motion = None;
           phase = phase1;
           system = Active;
@@ -459,25 +445,41 @@ void Chassis_control(void *argument)
           vx = 0.1f;
           vy = 0.0f;
         }
-      }else if (motion == Turn_around) {
+      }else {
+        if (motion_cnt > 0) motion_cnt--;
 
-        float dd = yaw_raw - yaw_angle;
-        if (dd >  180.0f) dd -= 360.0f;
-        if (dd < -180.0f) dd += 360.0f;
+        if (motion == Left) {
+          omega = -2.0f;
+          vx = 0.1f;
+          vy = 0.0f;
+        }else if (motion == Straight) {
+          omega = 0.0f;
+          vx = 0.1f;
+          vy = 0.0f;
+        }else if (motion == Right) {
+          omega = 2.0f;
+          vx = 0.1f;
+          vy = 0.0f;
+        }else if (motion == Turn_around) {
 
-        /* 到位 或 超时（陀螺漂移/堵转）→ 都进倒车，不能只等到位 */
-        if (fabsf(dd) <= PLACE_YAW_TOL || motion_cnt <= 0) {
-          motion     = Backward;
-          motion_cnt = PLACE_BACK_TICKS;         /* ★ 固定倒车时长 */
-        } else {
-          omega = (dd > 0.0f) ? -PLACE_OMEGA : PLACE_OMEGA;
-          vx    = 0.0f;
+          float dd = yaw_raw - yaw_angle;
+          if (dd >  180.0f) dd -= 360.0f;
+          if (dd < -180.0f) dd += 360.0f;
+
+          /* 到位 或 超时（陀螺漂移/堵转）→ 都进倒车，不能只等到位 */
+          if (fabsf(dd) <= PLACE_YAW_TOL || motion_cnt <= 0) {
+            motion     = Backward;
+            motion_cnt = PLACE_BACK_TICKS;         // 固定倒车时长
+          } else {
+            omega = (dd > 0.0f) ? -PLACE_OMEGA : PLACE_OMEGA;
+            vx    = 0.0f;
+            vy    = 0.0f;
+          }
+        }else if (motion == Backward) {
+          omega = 0.0f;
+          vx    = -0.05f;
           vy    = 0.0f;
         }
-      }else if (motion == Backward) {
-        omega = 0.0f;
-        vx    = -0.05f;
-        vy    = 0.0f;
       }
     }
 
@@ -510,14 +512,13 @@ void Chassis_control(void *argument)
 
     // 环岛动作
     if (roundabout) {
-      roundabout = 0;                     /* 取走标记，同一个环岛只处理一次 */
+      roundabout = 0;
       rb_flip    = RB_FLIP_TICKS;         /* 启动 N 拍强制直行 */
     }
     if (rb_flip) {
       rb_flip--;
-      if (rb_flip == 0u) {
-        /* ★ 强制直行结束 → 解锁，立刻可以继续做环岛判定 */
-        rb_lock = 0u;
+      if (rb_flip == 0) {
+        rb_lock = 0;
         rb_net  = 0.0f;
         rb_rate = 0.0f;
         rb_dir  = 0;
