@@ -91,37 +91,52 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
     /* 只处理 UART4（视觉）；遥控 / 机械臂模式下忽略，避免干扰 */
     if (huart != &huart4 || model != Gray_Scale) return;
 
-    // 校验长度/首尾字节
-    if (Size >= 3u && Size <= RX_BUF_SIZE &&
+    /* 帧格式：0xAA + 帧类别 + 帧信息 + 0x0D，固定 4 字节。
+       帧类别：'0'=低置信度/无数字/未确认灯色，'1'=数字识别，'2'=灯色。
+       帧信息：n=数字1(左) w=数字2(直) h=数字3(右)，e=红/黄，r=绿。 */
+    if (Size == 4u &&
         vision_message[0] == (char)0xAA &&
-        vision_message[Size - 1u] == (char)0x0D) {
+        vision_message[3] == (char)0x0D) {
 
         vision_len = Size;
 
-        switch (vision_message[1]) {
-            case 'n':                       /* 路口左转 */
-                motion = Left;
-                phase  = phase1;
-                break;
-            case 'w':                       /* 路口直行 */
-                motion = Straight;
-                phase  = phase1;
-                break;
-            case 'h':                       /* 路口右转 */
-                motion = Right;
-                phase  = phase1;
-                break;
-            case 'e':                       /* 红灯 / 黄灯 → 终点 */
-                motion = Stop;
-                system = Inactive;
-                break;
-            case 'r':                       /* 绿灯 → 继续循迹 */
-                motion = None;
-                system = Active;
-                break;
-            default:
-                break;
+        uint8_t cat  = (uint8_t)vision_message[1];   /* 帧类别 */
+        uint8_t info = (uint8_t)vision_message[2];   /* 帧信息 */
+
+        if (cat == '1') {
+            /* 帧类别 1 = 数字识别 */
+            switch (info) {
+                case 'n':                       /* 数字 1 → 左转 */
+                    motion = Left;
+                    phase  = phase1;
+                    break;
+                case 'w':                       /* 数字 2 → 直行 */
+                    motion = Straight;
+                    phase  = phase1;
+                    break;
+                case 'h':                       /* 数字 3 → 右转 */
+                    motion = Right;
+                    phase  = phase1;
+                    break;
+                default:
+                    break;
+            }
+        } else if (cat == '2') {
+            /* 帧类别 2 = 灯色 */
+            switch (info) {
+                case 'e':                       /* 红灯 / 黄灯 → 终点 */
+                    motion = Stop;
+                    system = Inactive;
+                    break;
+                case 'r':                       /* 绿灯 → 继续循迹 */
+                    motion = None;
+                    system = Active;
+                    break;
+                default:
+                    break;
+            }
         }
+        /* cat == '0'：低置信度 / 无数字 / 未确认灯色 → 忽略 */
     }
 
     // 清残留
