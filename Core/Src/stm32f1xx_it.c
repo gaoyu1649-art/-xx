@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "FreeRTOS.h"
 #include "task.h"
+#include "bsp_motor.h"
 
 /* FreeRTOS 端口的 tick 处理（port.c 里定义，没有公开头文件）*/
 extern void xPortSysTickHandler(void);
@@ -96,7 +97,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  Motor_EmergencyBrake();
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -111,7 +112,7 @@ void HardFault_Handler(void)
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-
+  Motor_EmergencyBrake();
   /* USER CODE END MemoryManagement_IRQn 0 */
   while (1)
   {
@@ -126,7 +127,7 @@ void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
-
+  Motor_EmergencyBrake();
   /* USER CODE END BusFault_IRQn 0 */
   while (1)
   {
@@ -141,7 +142,7 @@ void BusFault_Handler(void)
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
-
+  Motor_EmergencyBrake();
   /* USER CODE END UsageFault_IRQn 0 */
   while (1)
   {

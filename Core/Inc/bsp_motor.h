@@ -39,6 +39,7 @@ extern volatile float vy;
 extern volatile float omega;
 
 void Motor_Brake(void);
+void Motor_EmergencyBrake(void);   /* HardFault / 栈溢出 / Error_Handler 专用裸寄存器急刹 */
 void Motor_Init(void);
 void Motor_SetSpeed(uint8_t motor_id, float speed);
 

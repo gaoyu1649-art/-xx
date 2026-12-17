@@ -8,6 +8,13 @@
 
 volatile char     vision_message[RX_BUF_SIZE];
 volatile uint16_t vision_len;
+volatile uint8_t  vision_cmd;
+volatile uint32_t vision_rx_cnt;
+volatile uint32_t vision_ok_cnt;
+volatile uint8_t  vision_last_frame[4];
+volatile uint8_t  vision_digit_cand = 0u;
+volatile uint8_t  vision_digit_cnt  = 0u;
+static volatile uint8_t vision_red_streak = 0u;
 volatile char     RC_message[RX_BUF_SIZE];
 volatile uint16_t RC_len;
 volatile uint8_t  RC_ready;
@@ -86,63 +93,157 @@ static void rc_rx_byte_in(uint8_t byte)
     }
 }
 
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+void USART_Vision_StartDMA(void)
 {
-    /* 只处理 UART4（视觉）；遥控 / 机械臂模式下忽略，避免干扰 */
-    if (huart != &huart4 || model != Gray_Scale) return;
-
-    /* 帧格式：0xAA + 帧类别 + 帧信息 + 0x0D，固定 4 字节。
-       帧类别：'0'=低置信度/无数字/未确认灯色，'1'=数字识别，'2'=灯色。
-       帧信息：n=数字1(左) w=数字2(直) h=数字3(右)，e=红/黄，r=绿。 */
-    if (Size == 4u &&
-        vision_message[0] == (char)0xAA &&
-        vision_message[3] == (char)0x0D) {
-
-        vision_len = Size;
-
-        uint8_t cat  = (uint8_t)vision_message[1];   /* 帧类别 */
-        uint8_t info = (uint8_t)vision_message[2];   /* 帧信息 */
-
-        if (cat == '1') {
-            /* 帧类别 1 = 数字识别 */
-            switch (info) {
-                case 'n':                       /* 数字 1 → 左转 */
-                    motion = Left;
-                    phase  = phase1;
-                    break;
-                case 'w':                       /* 数字 2 → 直行 */
-                    motion = Straight;
-                    phase  = phase1;
-                    break;
-                case 'h':                       /* 数字 3 → 右转 */
-                    motion = Right;
-                    phase  = phase1;
-                    break;
-                default:
-                    break;
-            }
-        } else if (cat == '2') {
-            /* 帧类别 2 = 灯色 */
-            switch (info) {
-                case 'e':                       /* 红灯 / 黄灯 → 终点 */
-                    motion = Stop;
-                    system = Inactive;
-                    break;
-                case 'r':                       /* 绿灯 → 继续循迹 */
-                    motion = None;
-                    system = Active;
-                    break;
-                default:
-                    break;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (huart4.RxState == HAL_UART_STATE_READY) {
+        if (HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t *)vision_message, RX_BUF_SIZE) == HAL_OK) {
+            if (huart4.hdmarx != NULL) {
+                __HAL_DMA_DISABLE_IT(huart4.hdmarx, DMA_IT_HT);
             }
         }
-        /* cat == '0'：低置信度 / 无数字 / 未确认灯色 → 忽略 */
+    }
+    __set_PRIMASK(primask);
+}
+
+void USART_Vision_ResetState(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    vision_cmd        = 0u;
+    vision_red_streak = 0u;
+    vision_digit_cand = 0u;
+    vision_digit_cnt  = 0u;
+    __set_PRIMASK(primask);
+}
+
+static uint8_t vision_accept_digit(uint8_t info)
+{
+    if (info == vision_digit_cand) {
+        if (vision_digit_cnt < 255u) {
+            vision_digit_cnt++;
+        }
+    } else {
+        vision_digit_cand = info;
+        vision_digit_cnt  = 1u;
+    }
+    return (vision_digit_cnt >= VISION_DIGIT_CONFIRM) ? info : 0u;
+}
+
+static uint8_t vision_parse_buf(const uint8_t *buf, uint16_t size)
+{
+    uint8_t latest = 0u;
+
+    /* 逐字节扫描整段 DMA 数据，兼容：
+       - 连发多帧（Size = 8/12/...）或带尾随 \n（Size = 5）
+       - 4 字节新协议：AA + 类别('1'/'2' 或 0x01/0x02) + 信息 + 0D
+       - 3 字节旧协议：AA + 信息('n'/'w'/'h'/'e'/'r') + 0D */
+    for (uint16_t i = 0u; i < size; i++) {
+        if (buf[i] != 0xAAu) continue;
+
+        /* 优先匹配 4 字节帧：AA cat info 0D */
+        if ((uint16_t)(i + 3u) < size && buf[i + 3u] == 0x0Du) {
+            uint8_t cat  = buf[i + 1u];
+            uint8_t info = buf[i + 2u];
+
+            if ((cat == (uint8_t)'1' || cat == 1u) &&
+                (info == (uint8_t)'n' || info == (uint8_t)'w' || info == (uint8_t)'h')) {
+                vision_ok_cnt++;
+                uint8_t confirmed = vision_accept_digit(info);
+                if (confirmed != 0u) {
+                    latest = confirmed;
+                }
+                i += 3u;
+                continue;
+            }
+            if ((cat == (uint8_t)'2' || cat == 2u) &&
+                (info == (uint8_t)'e' || info == (uint8_t)'r')) {
+                vision_ok_cnt++;
+                if (info == (uint8_t)'e') {
+                    if (vision_red_streak < 255u) {
+                        vision_red_streak++;
+                    }
+                    if (vision_red_streak >= VISION_RED_CONFIRM) {
+                        latest = (uint8_t)'e';
+                    }
+                } else {
+                    vision_red_streak = 0u;
+                    latest = (uint8_t)'r';
+                }
+                i += 3u;
+                continue;
+            }
+            if (cat == (uint8_t)'0' || cat == 0u) {
+                vision_red_streak = 0u;
+                i += 3u;
+                continue;
+            }
+        }
+
+        /* 兼容 3 字节帧：AA info 0D */
+        if ((uint16_t)(i + 2u) < size && buf[i + 2u] == 0x0Du) {
+            uint8_t info = buf[i + 1u];
+            if (info == (uint8_t)'n' || info == (uint8_t)'w' || info == (uint8_t)'h') {
+                vision_ok_cnt++;
+                uint8_t confirmed = vision_accept_digit(info);
+                if (confirmed != 0u) {
+                    latest = confirmed;
+                }
+                i += 2u;
+                continue;
+            }
+            if (info == (uint8_t)'e') {
+                vision_ok_cnt++;
+                if (vision_red_streak < 255u) {
+                    vision_red_streak++;
+                }
+                if (vision_red_streak >= VISION_RED_CONFIRM) {
+                    latest = (uint8_t)'e';
+                }
+                i += 2u;
+                continue;
+            }
+            if (info == (uint8_t)'r') {
+                vision_ok_cnt++;
+                vision_red_streak = 0u;
+                latest = (uint8_t)'r';
+                i += 2u;
+                continue;
+            }
+        }
     }
 
-    // 清残留
-    for (uint16_t i = 0; i < RX_BUF_SIZE; i++) vision_message[i] = 0;
+    return latest;
+}
 
-    HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t*)vision_message, sizeof(vision_message));
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+    /* 只处理 UART4（视觉）*/
+    if (huart != &huart4) return;
+
+    /* 忽略 DMA 半传输事件，防止覆盖正在写入的缓冲区 */
+    if (HAL_UARTEx_GetRxEventType(huart) == HAL_UART_RXEVENT_HT) return;
+
+    vision_rx_cnt++;
+    vision_len = Size;
+
+    uint16_t copy_n = (Size > RX_BUF_SIZE) ? RX_BUF_SIZE : Size;
+    for (uint16_t i = 0u; i < 4u; i++) {
+        vision_last_frame[i] = (i < copy_n) ? (uint8_t)vision_message[i] : 0u;
+    }
+
+    /* 中断里只解析并写入 vision_cmd，不直接改 motion/phase/system，避免与 5ms 循迹任务冲突抽风 */
+    if (model == Gray_Scale && copy_n >= 3u) {
+        uint8_t cmd = vision_parse_buf((const uint8_t *)vision_message, copy_n);
+        if (cmd != 0u) {
+            vision_cmd = cmd;
+        }
+    }
+
+    for (uint16_t i = 0u; i < RX_BUF_SIZE; i++) vision_message[i] = 0;
+
+    USART_Vision_StartDMA();
 }
 
 /* ==========================================================================
@@ -166,7 +267,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         /* 视觉：出错必须重挂 DMA，否则视觉永久静默 */
         __HAL_UART_CLEAR_OREFLAG(&huart4);
         for (uint16_t i = 0; i < RX_BUF_SIZE; i++) vision_message[i] = 0;
-        (void)HAL_UARTEx_ReceiveToIdle_DMA(&huart4, (uint8_t *)vision_message, RX_BUF_SIZE);
+        USART_Vision_StartDMA();
         return;
     }
 

@@ -86,6 +86,23 @@ void Motor_Brake(void)
     PID_reset(&pid_r1); PID_reset(&pid_r2);
 }
 
+void Motor_EmergencyBrake(void)
+{
+    /* 故障兜底：不碰浮点、HAL 锁或 RTOS，直接写 TIM2/TIM8 比较寄存器双高刹车 */
+    if (RCC->APB1ENR & RCC_APB1ENR_TIM2EN) {
+        TIM2->CCR1 = 100u;
+        TIM2->CCR2 = 100u;
+        TIM2->CCR3 = 100u;
+        TIM2->CCR4 = 100u;
+    }
+    if (RCC->APB2ENR & RCC_APB2ENR_TIM8EN) {
+        TIM8->CCR1 = 100u;
+        TIM8->CCR2 = 100u;
+        TIM8->CCR3 = 100u;
+        TIM8->CCR4 = 100u;
+    }
+}
+
 void Motor_SetSpeed(uint8_t motor_id, float speed)
 {
     if ((motor_id < 1u) || (motor_id > 4u)) return;         // 越界保护

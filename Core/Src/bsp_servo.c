@@ -56,6 +56,34 @@ void Servo_USART2_IRQHandler(void)
 }
 #endif
 
+static osMutexId_t servo_bus_mutex = NULL;
+
+void Servo_BusInit(void)
+{
+    if (servo_bus_mutex == NULL) {
+        static const osMutexAttr_t attr = {
+            .name      = "servo_bus",
+            .attr_bits = osMutexRecursive | osMutexPrioInherit,
+        };
+        servo_bus_mutex = osMutexNew(&attr);
+    }
+}
+
+static bool servo_bus_lock(uint32_t timeout_ms)
+{
+    if (servo_bus_mutex == NULL || osKernelGetState() != osKernelRunning) {
+        return true;
+    }
+    return osMutexAcquire(servo_bus_mutex, timeout_ms) == osOK;
+}
+
+static void servo_bus_unlock(void)
+{
+    if (servo_bus_mutex != NULL && osKernelGetState() == osKernelRunning) {
+        (void)osMutexRelease(servo_bus_mutex);
+    }
+}
+
 void DelayMs(unsigned ms)
 {
     /* ⚠️ CMSIS 的 osDelay 不检查调度器状态，直接 vTaskDelay。
@@ -80,10 +108,15 @@ static void FormatDecimal(uint8_t *p, int z, int n)
 
 static bool ServoBus_Transact(uint8_t *s, int n, bool js, bool manual_motion)
 {
-    vTaskSuspendAll();
     (void)manual_motion;   /* 权限检查已删除：任何调用都放行 */
 
-    bool sent;
+    /* 使用递归互斥锁串行化 USART2 访问，避免 vTaskSuspendAll 阻塞 PID / 循迹 / IMU 调度 */
+    if (!servo_bus_lock(60u)) {
+        ck_tj[1]++;
+        return false;
+    }
+
+    bool sent = false;
 #ifdef STM32F103xE
     /* PA2 始终为开漏复用。总线空闲后发送，等最后一位完成立即切收。 */
     MODIFY_REG(USART2->CR1,USART_CR1_RE|USART_CR1_RXNEIE,USART_CR1_TE);
@@ -91,7 +124,7 @@ static bool ServoBus_Transact(uint8_t *s, int n, bool js, bool manual_motion)
     ck_xr=0;
     ck_dc=0;
     ck_dl=false;
-    HAL_Delay(1u);
+    DelayMs(1u);
     sent=HAL_UART_Transmit(&huart2,s,(uint16_t)n,8)==HAL_OK;
 
     uint32_t rx=USART_CR1_RE;
@@ -102,7 +135,7 @@ static bool ServoBus_Transact(uint8_t *s, int n, bool js, bool manual_motion)
     if(sent) ck_tj[0]++;
     else ck_tj[1]++;
 
-    xTaskResumeAll();
+    servo_bus_unlock();
     return sent;
 }
 
@@ -172,6 +205,8 @@ static int ServoBus_Query(int bh, const char *ml, uint8_t *hf, uint32_t sx)
 {
     if(bh<0 || bh>254) return 0;
 
+    if (!servo_bus_lock(80u)) return 0;
+
     volatile CkJl *jl=NULL;
     for(int i=0;i<3;i++)
     {
@@ -195,8 +230,10 @@ static int ServoBus_Query(int bh, const char *ml, uint8_t *hf, uint32_t sx)
     FormatDecimal(s+1,bh,3);
     memcpy(s+4,ml,ml_len);
     s[4+ml_len]='!';
-    if(ServoBus_Transact(s,(int)(5+ml_len),true,false)==false)
+    if(ServoBus_Transact(s,(int)(5+ml_len),true,false)==false) {
+        servo_bus_unlock();
         return 0;
+    }
 
     if(jl!=NULL) jl->ServoBus_Transact=1;
 
@@ -259,6 +296,7 @@ static int ServoBus_Query(int bh, const char *ml, uint8_t *hf, uint32_t sx)
 #endif
     if(cd>0) ck_tj[3]++;
     else if(jl!=NULL) jl->timeout++;
+    servo_bus_unlock();
     return cd;
 }
 

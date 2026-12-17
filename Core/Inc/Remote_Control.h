@@ -118,6 +118,11 @@ typedef struct {
 
 extern volatile Remote_Status g_rc_status;
 
+/* 遥控底盘期望速度（由 RC_chassis 更新，Chassis_control 每 5ms 结合角度环解算给四轮）*/
+extern volatile float rc_cmd_vx;
+extern volatile float rc_cmd_vy;
+extern volatile float rc_cmd_omega;
+
 /* ==========================================================================
  * 接口
  * ========================================================================== */

@@ -1,6 +1,7 @@
 #include "comp_imu.h"
 #include "bsp_imu.h"
 #include "stm32f1xx_hal.h"
+#include "cmsis_os.h"
 #include <math.h>
 
 volatile float yaw_angle = 0.0f;      // 偏航角（度）
@@ -39,29 +40,48 @@ static float gyro_lsb_per_dps(void)
     }
 }
 
-// 校准零漂
-void IMU_Calibrate(void)
+// 校准零漂（校验通信正常，失败返回 false 且不置 imu_ready）
+bool IMU_Calibrate(void)
 {
+    if (imu_fault != 0u || imu_chip_id != 0x0Fu) {
+        imu_ready = 0u;
+        return false;
+    }
+
     float sx = 0.0f, sy = 0.0f, sz = 0.0f;
     int16_t gx, gy, gz;
-    for(int i = 0; i < 200; i++) {
-        IMU_ReadGyro(&gx, &gy, &gz);
+    for (int i = 0; i < 200; i++) {
+        if (!IMU_ReadGyro(&gx, &gy, &gz)) {
+            imu_fault = 1u;
+            imu_ready = 0u;
+            return false;
+        }
         sx += (float)gx;
         sy += (float)gy;
         sz += (float)gz;
-        HAL_Delay(5);
+        if (osKernelGetState() == osKernelRunning) {
+            osDelay(5u);
+        } else {
+            HAL_Delay(5u);
+        }
     }
     gyro_x_offset = sx / 200.0f;
     gyro_y_offset = sy / 200.0f;
     gyro_z_offset = sz / 200.0f;
 
-    imu_ready = 1;
+    imu_fault = 0u;
+    imu_ready = 1u;
+    return true;
 }
 
 void IMU_Update(void)
 {
     int16_t gx, gy, gz;
-    IMU_ReadGyro(&gx, &gy, &gz);
+    if (!IMU_ReadGyro(&gx, &gy, &gz)) {
+        imu_fault = 1u;
+        return;                            // SPI 失败时不积分垃圾数据
+    }
+    imu_fault = 0u;
 
     imu_gx_raw = gx;
     imu_gy_raw = gy;

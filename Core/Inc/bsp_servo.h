@@ -18,6 +18,7 @@ extern const unsigned lift_speed_p;      /* 满杆速度：P1500±这 个值 */
 extern const unsigned lift_frame_s;      /* 发给舵机的 T：1 秒 */
 
 void DelayMs(unsigned ms);
+void Servo_BusInit(void);                               /* 创建舵机总线递归互斥锁（避免挂起调度器）*/
 void Servo_USART2_IRQHandler(void);                     /* stm32f1xx_it.c 调用 */
 bool Servo_SetMode(int id, int mode);                   /* #NNNPMODx! */
 int  Servo_ReadMode(int id);                            /* #NNNPMOD!  */
