@@ -74,7 +74,6 @@ float PID_CalcYaw(PID_t *pid, float target_deg, float actual_deg,
         pid->integral = 0.0f;
     }
 
-
     pid->derivative = -gyro_dps;
     float raw_out = pid->Kp * err + pid->Ki * pid->integral + pid->Kd * pid->derivative;
     float out     = YAW_PID_SIGN * raw_out;
@@ -91,6 +90,3 @@ void PID_reset(PID_t *pid) {
     pid->prev_error = 0.0f;
     pid->derivative = 0.0f;
 }
-
-// Created by Lenovo on 2026/11/1.
-//

@@ -95,5 +95,3 @@ float Gray_Omega(void)//判断偏转 + 权重积分
 
     return (p_term + d_term + i_term);
 }
-// Created by Lenovo on 2026/11/16.
-//

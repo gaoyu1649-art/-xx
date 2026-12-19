@@ -101,5 +101,3 @@ void IMU_Update(void)
         yaw_angle += real_gz * 0.005f;     // 必须和任务周期一致
     }
 }//
-// Created by Lenovo on 2026/11/18.
-//

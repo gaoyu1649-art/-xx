@@ -51,5 +51,3 @@ float Encoder_GetSpeed(uint8_t motor_id)
     /* 最后乘方向符号：让"正指令 → 物理向前 → 读数为正"三者一致 */
     return (float)cnt * (60.0f / (ENC_CPR * ENC_SAMPLE_S)) * (float)k_enc_sign[motor_id];
 }
-// Created by Lenovo on 2026/11/16.
-//

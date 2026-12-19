@@ -1,6 +1,3 @@
-//
-// Created by Lenovo on 2026/11/1.
-//
 #ifndef C_CAN_0_PID_H
 #define C_CAN_0_PID_H
 
@@ -16,7 +13,6 @@
 #define ki 0.1f
 #define kd 0.0f
 #define max 100.0f
-
 
 #define YAW_PID_SIGN      (-1.0f)
 #define RC_YAW_KP         0.008f

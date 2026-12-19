@@ -49,6 +49,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define RED_STOP_MAX_MS   5000u  // 红/黄灯停车固定保底上限：进入停车满 5 秒强制放行（收到绿灯可提前放行）
 #define WHITE_DEBOUNCE    4       // 确认丢线防抖
 #define SEARCH_OMEGA      2.5f
 #define K_Y               0.08f   // 横移速度随拐弯幅度改变
@@ -69,12 +70,6 @@
 #define PLACE_BACK_TICKS     60     // 掉头后倒车拍数（60 × 5ms = 0.3 秒；如需 0.5 秒改为 100）
 #define PLACE_FALLBACK_DEG   120.0f // 掉头超时兜底最小已转角度（低于此视为掉头失败急停不放物）
 #define MOTION_ACTION_TICKS  100    // 路口直行/起步直行拍数（100 × 5ms = 0.5 秒）
-#define STOP_SETTLE_TICKS    40u    // 路口停车消抖拍数（40 × 5ms = 200ms），等急刹点头完全停稳后再采视觉帧
-
-/* ★ 红蓝方 1/3 道转向镜像开关：
-   0 = 车视角固定：1('n')左转、2('w')直行、3('h')右转（当前蓝方实测约定）
-   1 = 左右镜像互换：1('n')右转、2('w')直行、3('h')左转（若红方镜像场 1/3 需对调则改 1）*/
-#define FIELD_MIRROR_1_3     0
 
 /* ★ 路口左/右转（视觉数字 1/3）：先往前走一小段让车中心压到横线上，再靠陀螺仪原地精准转 90° */
 #define TURN90_FWD_TICKS     110u   /* 转向前的直行拍数：110 × 5ms = 0.55s（约前进 11cm；不够往前加大、走过头减小）*/
@@ -83,14 +78,7 @@
 #define TURN90_OMEGA         1.2f   /* 原地转 90° 角速度（最后 20° 自动半速收尾）*/
 #define TURN90_MAX_TICKS     400    /* 转 90° 超时保护：400 × 5ms = 2.0s */
 
-/* ★ 环岛识别（全程唯一环岛，仅在 phase1 生效，兼容 1/2/3 三道及红蓝镜像地图）：
-   为什么不能用"反向角速度清零 rb_net"或把阈值调到 >=400°：
-   1) 圆环 7 点钟（三道汇合入口岔路）和 9 点钟（出环切线岔路）外侧都有支线，灰度巡线扫过岔路会产生
-      短暂反向纠偏脉冲；一旦带反向清零，rb_net 会在 7 点/9 点钟被反复清零，导致永远攒不够阈值而死循环转圈；
-   2) 真实一圈物理 360° 在固定 5ms 积分下约为 350°~355°：
-      - 以十字路口竖直朝上基准角 rb_yaw_origin 为零点，1/2/3 三道无论中间怎么拐，入环切点朝向均为 ±40°，
-        绕完一圈回到 9 点钟（红方 3 点钟）竖直出环切线时，净航向变化 |yaw_angle - rb_yaw_origin| 恒为 ~352°~355°；
-      - 同时要求连续弯道净转角 |rb_net| >= 240°（无反向清零，仅长直道清零），确保一定已在圆环内。 */
+/* 用连续弯道净转角确认入环，再用相对路口的航向判断出口。 */
 #define RB_MIN_ARC_DEG     240.0f  /* 圆环连续弯道最少净转角（兼容 1 道汇合点 +85° 反拐抵扣后 ~307° > 240°）*/
 #define RB_EXIT_YAW_DEG    352.0f  /* 相对路口竖直朝向的出环净航向阈值（与此前 2 道完美出弯的 -355° 对齐）*/
 #define RB_FLIP_TICKS      150u    /* 触发后强制直行拍数：150 × 5ms = 0.75s */
@@ -110,9 +98,9 @@
 /* USER CODE BEGIN Variables */
 volatile uint8_t  roundabout      = 0;     /* 1 = 识别到环岛（已转满一圈）*/
 static   float    rb_yaw_prev     = 0.0f;  /* 上一拍 yaw */
-volatile float    rb_yaw_origin   = 0.0f;  /* 路口竖直朝上基准航向（度，Live Watch 可看）*/
-volatile float    rb_yaw_delta    = 0.0f;  /* 相对路口基准的当前净航向角（度，Live Watch 可看）*/
-volatile float    rb_net          = 0.0f;  /* 连续弯道净转角（无反向清零，Live Watch 可看）*/
+volatile float    rb_yaw_origin   = 0.0f;  /* 路口竖直朝上基准航向（度）*/
+volatile float    rb_yaw_delta    = 0.0f;  /* 相对路口基准的当前净航向角（度）*/
+volatile float    rb_net          = 0.0f;  /* 连续弯道净转角（无反向清零）*/
 static   uint16_t rb_straight_cnt = 0u;    /* 连续直行拍数（达到阈值清零 rb_net）*/
 static   float    rb_gz_lpf       = 0.0f;  /* 低通角速度（°/s），滤除直道循迹左右微摆 */
 static volatile uint8_t rb_lock   = 0u;    /* 1 = 已触发；由 Chassis_control 在强制直行结束时清零 */
@@ -121,8 +109,7 @@ static volatile uint8_t searching   = 0u;  /* 1 = 正在丢线兜圈找线 */
 static volatile uint8_t search_done = 0u;  /* 1 = 丢线找线超时已停车 */
 volatile int Arm_ready = 0;              // 上电初始化只跑一次
 volatile int final_check = 0;
-volatile float rc_target_yaw = 0.0f;     /* 遥控航向保持的目标角（度，Live Watch 可看）*/
-volatile float rc_yaw_omega_out = 0.0f;  /* 遥控角度环本拍输出的纠偏 omega（Live Watch 可看）*/
+volatile float rc_target_yaw = 0.0f;     /* 遥控航向保持的目标角（度）*/
 
 /* USER CODE END Variables */
 osThreadId_t Chassis_controlHandle;
@@ -159,7 +146,6 @@ const osThreadAttr_t Servo_attributes = {
   .stack_size = 512 * 4,               /* 2 KB：Arm_Init / ServoBus_Query 有 ~200B 局部数组 */
   .priority = (osPriority_t) osPriorityNormal,
 };
-
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
@@ -238,13 +224,11 @@ void MX_FREERTOS_Init(void) {
 */
 /* USER CODE END Header_Chassis_control */
 
-
 void Chassis_control(void *argument)
 {
   /* USER CODE BEGIN Chassis_control */
   int motion_cnt               = MOTION_ACTION_TICKS; // 路口转向动作持续时间（5ms/拍）
-  int stop_cnt                 = 1000;
-  static uint16_t rb_flip      = 0;        // 环岛反转剩余拍数，0 = 不反转
+  static uint16_t rb_flip      = 0;        // 出环强制直行剩余拍数，红灯停车期间暂停
   static float last_omega      = 0.0f;
   static float search_dir      = 1.0f;
   static uint8_t search_force  = 0;        // 1 = 强制旋转（即使上一拍在直行）
@@ -258,13 +242,13 @@ void Chassis_control(void *argument)
   static uint8_t hold_check    = 0;
   static uint8_t rc_yaw_locked = 0;        /* 1 = 遥控平移/直行期间已锁定目标航向 */
   static uint8_t rc_yaw_settle = 0;        /* 松开转向杆后的惯性稳定倒计时（5ms/拍）*/
-  uint8_t  stop_settle_cnt     = 0u;       /* 路口刚停下时的消抖倒计时 */
   uint8_t  start_pad_clear_cnt = 0u;       /* 起步离开蓝/红启动垫压上正常单线的确认计数 */
   uint16_t turn_fwd_cnt        = 0u;       /* 路口左/右转前的直行倒计时（5ms/拍）*/
   float    turn_start_yaw      = 0.0f;     /* 路口开始左/右转时的起始偏航角 */
   float    place_start_yaw     = 0.0f;     /* 终点开始掉头时的起始角 */
+  uint32_t red_stop_start_ms   = 0u;       /* 进入红/黄灯停车的起始时刻（ms）*/
+  bool     red_timed_out       = false;    /* 超时强制放行锁：防同一红/黄灯下一拍再次刹停，收到绿灯后解除 */
   Model_t prev_model = Chassis_Control;
-
 
   for(;;)
   {
@@ -276,10 +260,10 @@ void Chassis_control(void *argument)
         roundabout        = 0;
         final_check       = 0;
         finish_locked     = 0u;
-        vision_motion_new = 0u;
-        stop_settle_cnt     = 0u;
         start_pad_clear_cnt = 0u;
         turn_fwd_cnt        = 0u;
+        red_stop_start_ms   = 0u;
+        red_timed_out       = false;
         USART_Vision_ResetState();
         vx = vy = omega     = 0.0f;
         taskENTER_CRITICAL();
@@ -299,7 +283,6 @@ void Chassis_control(void *argument)
           rc_yaw_locked    = 0u;
           rc_yaw_settle    = 0u;
           rc_target_yaw    = yaw_angle;
-          rc_yaw_omega_out = 0.0f;
           PID_reset(&pid_yaw);
         }
 
@@ -318,7 +301,6 @@ void Chassis_control(void *argument)
           rc_yaw_locked    = 0u;
           rc_yaw_settle    = RC_YAW_SETTLE_TICKS;
           rc_target_yaw    = yaw_angle;
-          rc_yaw_omega_out = 0.0f;
           PID_reset(&pid_yaw);
         } else if (fabsf(cmd_vx) > 1e-4f || fabsf(cmd_vy) > 1e-4f) {
           /* ② 前后/左右平移且未打转向：启用角度环锁航向纠偏 */
@@ -326,7 +308,6 @@ void Chassis_control(void *argument)
             if (rc_yaw_settle > 0u) {
               rc_yaw_settle--;
               rc_target_yaw    = yaw_angle;
-              rc_yaw_omega_out = 0.0f;
               PID_reset(&pid_yaw);
             } else {
               if (!rc_yaw_locked) {
@@ -336,12 +317,10 @@ void Chassis_control(void *argument)
               }
               out_omega        = PID_CalcYaw(&pid_yaw, rc_target_yaw, yaw_angle,
                                              imu_gz_real, RC_YAW_DEADBAND, false);
-              rc_yaw_omega_out = out_omega;
             }
           } else {
             /* IMU 未就绪或故障时退化为纯手动，保证遥控不断控 */
             rc_yaw_locked    = 0u;
-            rc_yaw_omega_out = 0.0f;
             out_omega        = 0.0f;
           }
         } else {
@@ -349,7 +328,6 @@ void Chassis_control(void *argument)
           rc_yaw_locked    = 0u;
           if (rc_yaw_settle > 0u) rc_yaw_settle--;
           rc_target_yaw    = yaw_angle;
-          rc_yaw_omega_out = 0.0f;
           PID_reset(&pid_yaw);
         }
 
@@ -362,7 +340,6 @@ void Chassis_control(void *argument)
         /* Arm_Control：复位遥控角度环状态 */
         rc_yaw_locked    = 0u;
         rc_yaw_settle    = 0u;
-        rc_yaw_omega_out = 0.0f;
         PID_reset(&pid_yaw);
       }
 
@@ -375,21 +352,13 @@ void Chassis_control(void *argument)
     if (prev_model != Gray_Scale) {
       rc_yaw_locked    = 0u;
       rc_yaw_settle    = 0u;
-      rc_yaw_omega_out = 0.0f;
       PID_reset(&pid_yaw);
-    }
-
-    if (!imu_ready) {
-      Motor_Brake();
-      taskENTER_CRITICAL();
-      for (unsigned i = 0; i < 4; i++) target_rpm[i] = 0.0f;
-      taskEXIT_CRITICAL();
-      osDelay(5);
-      continue;
     }
 
     // 切入循迹模式：完整初始化所有循迹/环岛/终点状态
     if (prev_model != Gray_Scale) {
+      red_stop_start_ms = 0u;
+      red_timed_out     = false;
       Gray_Init();
       searching = search_done
       = find_cnt = white_cnt
@@ -399,8 +368,6 @@ void Chassis_control(void *argument)
       corner_dir      = 0;
       search_hint     = 0;
       search_force    = 0;
-      stop_cnt            = 1000;
-      stop_settle_cnt     = 0u;
       start_pad_clear_cnt = 0u;
       turn_fwd_cnt        = 0u;
       turn_start_yaw      = 0.0f;
@@ -411,8 +378,6 @@ void Chassis_control(void *argument)
       hold_cnt          = 100;            // 保向窗口 100 拍 = 0.5 秒
       final_check       = 0;              // 终点确认
       finish_locked     = 0u;             // 解除终点锁
-      vision_motion_new = 0u;
-      USART_Vision_ResetState();
       roundabout        = 0;              // 环岛触发标志
       rb_flip           = 0;              // 环岛强制直行拍数
       taskENTER_CRITICAL();
@@ -432,69 +397,65 @@ void Chassis_control(void *argument)
       system = Active;
     }
 
-    /* 刚切入循迹且龙门正在收起时，原地刹停等龙门收完再发车：
-       防止到十字路口时龙门横梁正扫过镜头干扰数字识别，同时避免四轮起步与舵机抢 8V/5A 电源 */
-    if (phase == phase0 && (arm_force_fold_request || servo_busy)) {
-      USART_Vision_ResetState();
-      Motor_Brake();
+    // 环岛动作（全程唯一环岛：仅在 phase1 陀螺仪转满一圈后强制直行出弯，并彻底清理残留）
+    if (roundabout) {
+      roundabout = 0;
+      if (motion == None && !finish_locked && phase == phase1 && !rb_done) {
+        rb_flip      = RB_FLIP_TICKS;          /* 启动 N 拍强制直行 */
+        rb_done      = 1u;                     /* 唯一环岛已完成，锁死防二次误触发 */
+        searching    = 0u;
+        search_done  = 0u;
+        search_force = 0u;
+        find_cnt     = 0u;
+        white_cnt    = 0u;
+        wait_cnt     = 0u;
+        corner_dir   = 0;
+        search_hint  = 0;
+        hold_check   = 0u;
+        hold_cnt     = 100u;
+        last_omega   = 0.0f;
+        Gray_BiasReset();
+      } else {
+        USART_Vision_SetLightEnabled(0u);
+        taskENTER_CRITICAL();
+        rb_lock         = 0u;
+        rb_net          = 0.0f;
+        rb_straight_cnt = 0u;
+        taskEXIT_CRITICAL();
+      }
+    }
+
+    /* 重复红黄灯不续时，超时放行后等绿灯解除防重停锁。 */
+    if (vision_light_enabled && !finish_locked) {
+      taskENTER_CRITICAL();
+      const uint8_t light = vision_light;
+      const bool green = (light == 'r');
+      if (green) red_timed_out = false;
+
+      if (light == 'e' && motion == None && !red_timed_out) {
+        red_stop_start_ms = HAL_GetTick();
+        motion = Red_Stop;
+        system = Inactive;
+      } else if (motion == Red_Stop &&
+                 (green || (uint32_t)(HAL_GetTick() - red_stop_start_ms) >= RED_STOP_MAX_MS)) {
+        red_timed_out = !green;
+        motion = None;
+        system = Active;
+      }
+      taskEXIT_CRITICAL();
+    }
+
+    /* 先完成模式切换再等待，保证 IMU 校准期间退出循迹也会清掉路线。
+       先把四轮目标一起清零，再刹车，避免高优先级 PID 抢占时沿用旧速度。 */
+    if (!imu_ready || motion == Red_Stop ||
+        (phase == phase0 && (!Arm_ready || arm_force_fold_request || servo_busy || !vision_route))) {
       taskENTER_CRITICAL();
       for (unsigned i = 0; i < 4; i++) target_rpm[i] = 0.0f;
       taskEXIT_CRITICAL();
+      Motor_Brake();
       prev_model = model;
       osDelay(5);
-      continue;
-    }
-
-    /* 统一在 5ms 主循环消费视觉指令，避免中断中途改状态与循迹冲突抽风 */
-    {
-      uint8_t vcmd = vision_cmd;
-      if (vcmd != 0u) {
-        vision_cmd = 0u;
-        if (!finish_locked && motion != Turn_around && motion != Backward) {
-          if (vcmd == (uint8_t)'n' || vcmd == (uint8_t)'w' || vcmd == (uint8_t)'h') {
-            /* 数字识别：仅在路口停稳消抖完成后（phase0 + Stop + stop_settle_cnt==0）生效 */
-            if (phase == phase0 && motion == Stop && stop_settle_cnt == 0u) {
-              Motion_t dir_1  = (FIELD_MIRROR_1_3 != 0) ? Right : Left;
-              Motion_t dir_3  = (FIELD_MIRROR_1_3 != 0) ? Left  : Right;
-              Motion_t chosen = (vcmd == (uint8_t)'n') ? dir_1 :
-                                (vcmd == (uint8_t)'w') ? Straight : dir_3;
-              phase = phase1;
-              USART_Vision_ResetState();
-              if (chosen == Left || chosen == Right) {
-                /* 左/右转：先往前直走 TURN90_FWD_TICKS，再靠陀螺仪精准原地转 90° */
-                motion         = chosen;
-                turn_fwd_cnt   = TURN90_FWD_TICKS;
-                turn_start_yaw = yaw_angle;
-                motion_cnt     = TURN90_MAX_TICKS;
-                system         = Inactive;
-              } else {
-                /* 数字 2（直行进二道）：与无屏幕超时一致，0 盲走直接交还灰度循迹！
-                   phase1 的 All_Black 分支本身就会保向直行离开十字黑线，
-                   避免 0.5s 盲冲直接越过二道开头仅 ~16cm 处的第一个右直角。 */
-                turn_fwd_cnt   = 0u;
-                motion         = None;
-                system         = Active;
-                omega          = 0.0f;
-                vx             = 0.1f;
-                vy             = 0.0f;
-              }
-            }
-          } else if (vcmd == (uint8_t)'e') {
-            /* 红/黄灯：严格仅在出环岛后的 phase2（隧道前）且正常循迹时生效，
-               杜绝在 phase0/phase1 被二道正上方的红色点阵号码牌误触发永久刹死 */
-            if (phase == phase2 && motion == None && rb_flip == 0u) {
-              motion = Red_Stop;
-              system = Inactive;
-            }
-          } else if (vcmd == (uint8_t)'r') {
-            /* 绿灯：仅解除红灯停车 */
-            if (motion == Red_Stop) {
-              motion = None;
-              system = Active;
-            }
-          }
-        }
-      }
+      continue;   /* 不消耗起步或出环直行拍数 */
     }
 
     bool exit_near_center_follow = false;
@@ -582,7 +543,6 @@ void Chassis_control(void *argument)
         vy = 0.0f;
         last_omega = 0.0f;
       } else if (gray_state == All_White) {
-          // 防抖
         if (white_cnt < WHITE_DEBOUNCE) {
           white_cnt++;
           omega = last_omega;
@@ -623,19 +583,28 @@ void Chassis_control(void *argument)
           Motor_Brake();
         }
       } else if (gray_state == All_Black) {
-        stop_cnt = 1000;
-
-        // 五路全黑，不同阶段执行不同动作
-        if (phase == phase0) {                        //停车识别路线
-          if (motion != Stop) {
-            USART_Vision_ResetState();                // 清空刹车前在途旧视觉帧
-            stop_settle_cnt = STOP_SETTLE_TICKS;      // 留 200ms 停稳消抖窗口
-          }
-          motion        = Stop;
+        // 首次五路全黑：立即执行起步前锁定的路线，保留原来的转弯定位距离。
+        if (phase == phase0) {
+          uint8_t route = vision_route;
           yaw_raw       = yaw_angle;
-          rb_yaw_origin = yaw_angle;                  // 记录路口竖直朝上基准航向，供环岛出弯对齐
+          rb_yaw_origin = yaw_angle;
           white_cnt     = 0;
-          Motor_Brake();
+          phase         = phase1;
+          if (route == 'w') {
+            /* 二道直接交还循迹，避免盲走越过第一个直角。 */
+            motion = None;
+            vx     = 0.1f;
+            vy     = 0.0f;
+            omega  = 0.0f;
+          } else {
+            /* 保留视觉原始数字。红方 K8：1 左 3 右；蓝方 K3：1 右 3 左。 */
+            const bool left = (track_field == FIELD_RED) ? (route == 'n') : (route == 'h');
+            motion         = left ? Left : Right;
+            turn_fwd_cnt   = TURN90_FWD_TICKS;
+            turn_start_yaw = yaw_angle;
+            motion_cnt     = TURN90_MAX_TICKS;
+            system         = Inactive;
+          }
         } else if (phase == phase1) {                 // 路口正常行驶：朝 yaw_raw 修正航向
           float dd = yaw_raw - yaw_angle;
           if (dd >  180.0f) dd -= 360.0f;
@@ -656,6 +625,7 @@ void Chassis_control(void *argument)
           corner_dir    = 0;
           system        = Inactive;
           finish_locked = 1u;                         // 锁定终点流程，禁止视觉/环岛打断
+          USART_Vision_SetLightEnabled(0u);
           roundabout    = 0;
           rb_flip       = 0;
 
@@ -689,39 +659,11 @@ void Chassis_control(void *argument)
       }
     }
 
-    // 路口 / 红灯 / 终点动作（仅在 Gray_Scale 内执行）
+    // 路口 / 终点动作（仅在 Gray_Scale 内执行）
     if (motion != None) {
       system = Inactive;             // 动作期间不走循迹
 
-      if (vision_motion_new) {
-        vision_motion_new = 0u;
-        motion_cnt        = MOTION_ACTION_TICKS;     // 视觉新下发转向时强制重置完整时长
-      }
-
-      if (motion == Red_Stop) {
-        /* 红/黄灯停车：无限等待绿灯，不超时自行起步 */
-        Motor_Brake();
-      } else if (motion == Stop) {
-        Motor_Brake();
-        if (stop_settle_cnt > 0u) {
-          stop_settle_cnt--;
-          USART_Vision_ResetState();   /* 停稳前持续清零旧帧与数字累计计数，只采停稳后的干净帧 */
-        }
-        if (stop_cnt > 0) {
-          stop_cnt--;
-        }
-        if (stop_cnt <= 0) {         // 路口等待视觉超时 → 切 phase1 直行离开黑块
-          stop_cnt        = 1000;
-          stop_settle_cnt = 0u;
-          USART_Vision_ResetState();
-          motion          = None;
-          phase           = phase1;
-          system          = Active;
-          omega           = 0.0f;
-          vx              = 0.1f;
-          vy              = 0.0f;
-        }
-      } else if (motion == Left || motion == Right) {
+      if (motion == Left || motion == Right) {
         /* ① 先往前走一小段，把车体旋转中心送到路口横线上 */
         if (turn_fwd_cnt > 0u) {
           turn_fwd_cnt--;
@@ -842,36 +784,9 @@ void Chassis_control(void *argument)
       system = Inactive;
     }
 
-    // 环岛动作（全程唯一环岛：仅在 phase1 陀螺仪转满一圈后强制直行出弯，并彻底清理残留）
-    if (roundabout) {
-      roundabout = 0;
-      if (motion == None && !finish_locked && phase == phase1 && !rb_done) {
-        rb_flip      = RB_FLIP_TICKS;          /* 启动 N 拍强制直行 */
-        rb_done      = 1u;                     /* 唯一环岛已完成，锁死防二次误触发 */
-        searching    = 0u;
-        search_done  = 0u;
-        search_force = 0u;
-        find_cnt     = 0u;
-        white_cnt    = 0u;
-        wait_cnt     = 0u;
-        corner_dir   = 0;
-        search_hint  = 0;
-        hold_check   = 0u;
-        hold_cnt     = 100u;
-        last_omega   = 0.0f;
-        Gray_BiasReset();
-      } else {
-        taskENTER_CRITICAL();
-        rb_lock         = 0u;
-        rb_net          = 0.0f;
-        rb_straight_cnt = 0u;
-        taskEXIT_CRITICAL();
-      }
-    }
     if (rb_flip) {
       rb_flip--;
       if (rb_flip == 0) {
-        USART_Vision_ResetState();             /* 清掉绕环岛扫过红屏攒下的红灯计数，再开放 phase2 红绿灯 */
         taskENTER_CRITICAL();
         rb_lock         = 0u;
         rb_net          = 0.0f;
@@ -969,12 +884,7 @@ void IMU_read(void *argument)
   {
     IMU_Update();           // 更新偏转角度
 
-    /* ==================== 环岛识别（全程唯一环岛，仅 phase1 生效，兼容 1/2/3 道与红蓝镜像场）====================
-       1) 绝不做"反向角速度清零 rb_net"：圆环 7 点钟入口岔路与 9 点钟出口岔路外侧支线会引发灰度短暂反向纠偏，
-          一旦反向清零会导致每圈在岔路处清零而无限转圈；用带符号 rb_net += d，正负抖动自然互相抵消、不丢总转角；
-       2) 用相对十字路口竖直基准角 rb_yaw_origin 的净偏航角 rb_yaw_delta 对齐竖直出环切线（±352°）：
-          无论走 1/2/3 哪条道，入环切点均为 ±40°，绕满一圈对准竖直出环线时 |yaw_angle - rb_yaw_origin| 恒为 ~352°~355°
-          （不会像单独用 rb_net 那样因 3 道在 +40° 斜直道清零而在 -315° 提前 40° 飞出，也不会因阈值 >=400° 错过岔路死循环）。 */
+    /* 岔路纠偏可能短暂反转，保留带符号积分，只在持续直行时清零。 */
     {
       float d = yaw_angle - rb_yaw_prev;     /* 本拍转角（度）：左转(CCW)>0，右转(CW)<0 */
       rb_yaw_prev  = yaw_angle;
@@ -1000,10 +910,18 @@ void IMU_read(void *argument)
           if (fabsf(rb_net) >= RB_MIN_ARC_DEG &&
               ((rb_net < 0.0f && rb_yaw_delta <= -RB_EXIT_YAW_DEG) ||
                (rb_net > 0.0f && rb_yaw_delta >=  RB_EXIT_YAW_DEG))) {
-            roundabout      = 1u;
-            rb_net          = 0.0f;
-            rb_straight_cnt = 0u;
-            rb_lock         = 1u;
+            /* 达标时立即收灯色。到下一次底盘调度前，UART4 可能已收到整批红灯帧。
+               复核运行状态，防止算角度途中被切回遥控，再一起发布出环事件。 */
+            taskENTER_CRITICAL();
+            if (model == Gray_Scale && system == Active && motion == None &&
+                !finish_locked && phase == phase1 && !rb_done && !rb_lock) {
+              USART_Vision_SetLightEnabled(1u);
+              rb_lock         = 1u;
+              rb_net          = 0.0f;
+              rb_straight_cnt = 0u;
+              roundabout      = 1u;
+            }
+            taskEXIT_CRITICAL();
           }
         }
       } else {
@@ -1043,13 +961,11 @@ void PID_control(void *argument)
       fabsf(target_rpm[2]) < 0.5f && fabsf(target_rpm[3]) < 0.5f) {
         Motor_Brake();
       } else {
-        // 计算 PID 输出
         float out_l1 = PID_Calc(&pid_l1, target_rpm[0], rpm_l1);
         float out_l2 = PID_Calc(&pid_l2, target_rpm[1], rpm_l2);
         float out_r1 = PID_Calc(&pid_r1, target_rpm[2], rpm_r1);
         float out_r2 = PID_Calc(&pid_r2, target_rpm[3], rpm_r2);
 
-        // 输出给电机
         Motor_SetSpeed(MOTOR_L1, out_l1);
         Motor_SetSpeed(MOTOR_L2, out_l2);
         Motor_SetSpeed(MOTOR_R1, out_r1);
@@ -1084,14 +1000,14 @@ void Servo_Control(void *argument)
 
     /* ---- ① 切到循迹：强制收起龙门 ---- */
     if (arm_force_fold_request) {
+      servo_busy = true;                       /* 先置忙，再清请求，避免底盘在两次赋值之间抢跑 */
       arm_force_fold_request = 0;
-      servo_busy = true;                       /* 阻塞动作开始：摇杆增量暂停 */
       Arm_Gantry_Switch(gantry_down_position);
       servo_busy = false;
       gantry_folded = true;
     }
 
-    /* ---- ② 龙门 收起 ⇄ 放开（bit4）---- */
+    /* ---- ② 龙门 收起 ⇄ 放开（K5 / bit2）---- */
     if (arm_toggle_gantry_request) {
       arm_toggle_gantry_request = 0;
       gantry_folded = !gantry_folded;
@@ -1100,7 +1016,7 @@ void Servo_Control(void *argument)
       servo_busy = false;
     }
 
-    /* ---- ③ 夹爪 加紧 ⇄ 放松（bit3）---- */
+    /* ---- ③ 夹爪 加紧 ⇄ 放松（K4 / bit1）---- */
     if (arm_toggle_clamp_request) {
       arm_toggle_clamp_request = 0;
       clamp_closed = !clamp_closed;

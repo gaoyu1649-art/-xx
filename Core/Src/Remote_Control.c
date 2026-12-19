@@ -11,7 +11,12 @@
 #include "bsp_servo.h"
 #include "cmsis_os.h"
 
-volatile Remote_Status g_rc_status;
+static bool rc_connected;
+static uint32_t last_frame_ms;
+
+static void RC_Key(uint8_t keys);
+static void RC_chassis(const RC_Stick *stick);
+
 volatile float rc_cmd_vx    = 0.0f;
 volatile float rc_cmd_vy    = 0.0f;
 volatile float rc_cmd_omega = 0.0f;
@@ -25,10 +30,6 @@ static bool     stick_timed_out;
 
 /* 本拍帧快照：在临界区里从 RC_message 整帧拷一份，之后所有解析都读这份 */
 static uint8_t rc_snap[RC_FRAME_MAX];
-
-/* ==========================================================================
- * 小工具
- * ========================================================================== */
 
 static int16_t rc_le16(const uint8_t *b)
 {
@@ -66,7 +67,7 @@ static void rc_stop_all(void)
 
 /* 解包摇杆帧 DATA（8 字节 = 4 个 int16 LE）。
    任一轴越界 → 整帧作废（防止错位半帧被当成有效数据）。*/
-static bool rc_unpack_stick(int16_t *x, int16_t *y, int16_t *w, int16_t *s)
+static bool rc_unpack_stick(RC_Stick *stick)
 {
     const uint8_t *d = rc_snap + 4;
 
@@ -77,90 +78,63 @@ static bool rc_unpack_stick(int16_t *x, int16_t *y, int16_t *w, int16_t *s)
 
     if (!rc_axis_valid(ax) || !rc_axis_valid(ay) ||
         !rc_axis_valid(aw) || !rc_axis_valid(as)) {
-        g_rc_status.errors++;
         return false;
     }
-
-    g_rc_status.stick.x = ax;
-    g_rc_status.stick.y = ay;
-    g_rc_status.stick.w = aw;
-    g_rc_status.stick.s = as;
-    g_rc_status.frames++;
 
     last_stick_ok_ms = HAL_GetTick();
     stick_timed_out  = false;
 
-    *x = ax; *y = ay; *w = aw; *s = as;
+    *stick = (RC_Stick){ax, ay, aw, as};
     return true;
 }
 
-/* ==========================================================================
- * 初始化
- * ========================================================================== */
-
 void Remote_Control_Start(void)
 {
-    memset((void *)&g_rc_status, 0, sizeof g_rc_status);
+    rc_connected = false;
+    last_frame_ms = 0u;
     previous_keys    = 0u;
     last_stick_ok_ms = 0u;
     stick_timed_out  = false;
 
-    /* 上电默认：遥控模式 + 使能
-       model  = 控制模式（Chassis_Control / Arm_Control / Gray_Scale）
-       system = 使能（Active）/ 失能（Inactive）*/
     model      = Chassis_Control;
     system     = Active;
 
     USART_User_Start();      /* 启动 UART5 单字节中断接收 */
 }
 
-/* ==========================================================================
- * 主入口
- * ========================================================================== */
-
 void RC_Judge(void)
 {
     uint32_t now = HAL_GetTick();
 
-    /* ---- 1) 链路超时：每拍都查，不依赖有没有新帧 ---- */
-    if (g_rc_status.connected &&
-        (uint32_t)(now - g_rc_status.last_frame_ms) >= RC_LINK_TIMEOUT_MS) {
+    if (rc_connected &&
+        (uint32_t)(now - last_frame_ms) >= RC_LINK_TIMEOUT_MS) {
 
-        g_rc_status.connected = false;
-        memset((void *)&g_rc_status.stick, 0, sizeof g_rc_status.stick);
+        rc_connected = false;
         previous_keys    = 0u;
         last_stick_ok_ms = 0u;
         stick_timed_out  = true;
 
-        /* ★ 丢线必须停住执行机构：
-             底盘不清 target_rpm 会保持最后速度；
-             升降是定时模式，不主动叫停会一直转。*/
         rc_stop_all();
     }
 
-    /* ---- 1b) 有效摇杆数据超时：即使心跳/按键/非法摇杆帧仍在到达，
-       只要超过超时窗口没有合法摇杆数据，手动模式下必须立刻归零，避免保持旧速度 ---- */
-    if (g_rc_status.connected &&
+    /* 心跳仍在也要独立检查摇杆超时。 */
+    if (rc_connected &&
         !stick_timed_out &&
         last_stick_ok_ms != 0u &&
         (uint32_t)(now - last_stick_ok_ms) >= RC_LINK_TIMEOUT_MS) {
 
         stick_timed_out = true;
-        memset((void *)&g_rc_status.stick, 0, sizeof g_rc_status.stick);
         if (model == Chassis_Control || model == Arm_Control) {
             rc_stop_all();
         }
     }
 
-    /* ---- 2) 没有新帧就结束 ---- */
     if (!RC_ready) return;
 
-    /* ---- 2b) 快照：整帧在临界区里拷走，之后只解析本地副本 ----
-       ISR 会在任意时刻用新帧覆盖 RC_message。如果"读帧头 → 清标志 → 读数据"
-       中间来了新帧，就会拿到"头是旧的、数据是新的"，或者那一帧被静默吞掉。 */
+    /* 在临界区内取走整帧，避免被中断覆盖。 */
     uint8_t n;
     taskENTER_CRITICAL();
-    n = (uint8_t)RC_len;
+    n = RC_len;
     if (n > (uint8_t)RC_FRAME_MAX) n = (uint8_t)RC_FRAME_MAX;
     memcpy(rc_snap, (const void *)RC_message, n);
     RC_ready = 0u;
@@ -168,96 +142,51 @@ void RC_Judge(void)
 
     uint8_t cmd = rc_snap[3];
     uint8_t len = rc_snap[2];
-    g_rc_status.last_cmd = cmd;
-    g_rc_status.last_len = len;
 
-    /* ---- 3) 本协议是固定 14 字节定长帧：LEN 必须恒为 9 ----
-       ⚠️ 这一步必须在"链路保活"之前：LEN 不合法的帧不能算链路有效，
-          否则遥控器刷错固件时车会以为链路正常、永远不会触发丢线停机。 */
-    if (len != RC_DATA_LEN) {
-        g_rc_status.errors++;
+    /* UART5 已校验 CRC。只给按键命令兼容短帧，长度错误不得刷新保活。 */
+    const bool short_key = cmd == RC_CMD_KEY && len == RC_KEY_SHORT_LEN;
+    if (n != 5u + len || (len != RC_DATA_LEN && !short_key)) {
         return;
     }
 
-    /* ---- 4) 判断是按键数据还是摇杆数据，再按 model 分派 ---- */
     switch (cmd) {
         case RC_CMD_STICK: {
-            uint16_t prev_frames = g_rc_status.frames;
+            RC_Stick stick;
+            if (!rc_unpack_stick(&stick)) return;
             if (model == Chassis_Control) {
-                RC_chassis();                       /* 摇杆 → 底盘 */
+                RC_chassis(&stick);
             } else if (model == Arm_Control) {
-                RC_Arm();                           /* 摇杆 → 机械臂 */
-            } else {
-                /* Gray_Scale（循迹）：摇杆不参与控制，但仍校验帧合法性用于链路统计 */
-                int16_t rx, ry, rw, rs;
-                (void)rc_unpack_stick(&rx, &ry, &rw, &rs);
-            }
-            /* 仅当本帧摇杆数据合法通过校验时刷新链路保活 */
-            if (g_rc_status.frames != prev_frames) {
-                g_rc_status.last_frame_ms = now;
-                g_rc_status.connected     = true;
+                Arm_Gantry(stick.x);
+                Arm_Clamp(stick.w);
+                Arm_Lift(stick.s);
             }
             break;
         }
-
         case RC_CMD_KEY:
-            g_rc_status.last_frame_ms = now;
-            g_rc_status.connected     = true;
-            /* 取出按键数据判断：
-                 为空（没有键按下）→ 不执行任何指令，只复位边沿检测状态；
-                 非空（有键按下）  → 调用 RC_Key() 执行对应指令。 */
-            if ((uint8_t)rc_snap[4] != 0u) {
-                RC_Key();
-            } else {
-                previous_keys         = 0u;   /* 已全部松开，下次按下要重新算边沿 */
-                g_rc_status.last_keys = 0u;
-            }
-            break;
-
         case RC_CMD_MODE:
         case RC_CMD_HEARTBEAT:
         case RC_CMD_DEBUG:
-            g_rc_status.last_frame_ms = now;
-            g_rc_status.connected     = true;
-            /* 合法帧，仅用于保活 / 排查，不参与控制 */
             break;
-
         default:
-            g_rc_status.errors++;
-            break;
+            return;
     }
+    last_frame_ms = now;
+    rc_connected = true;
+    if (cmd == RC_CMD_KEY) RC_Key(rc_snap[4]);
 }
 
-/* ==========================================================================
- * 按键数据
- * ========================================================================== */
-
-void RC_Key(void)
+static void RC_Key(uint8_t keys)
 {
-    uint8_t keys = rc_snap[4];
-
-    g_rc_status.last_keys  = keys;
-    g_rc_status.keys_seen |= keys;                  /* 排查：按过的位永不丢 */
-
-    /* 排查：记录 keys 变化序列，用来反推每个物理键对应哪一位 */
-    {
-        uint8_t last = (g_rc_status.key_hist_n > 0u)
-                     ? g_rc_status.key_hist[g_rc_status.key_hist_n - 1u] : 0xFFu;
-        if (keys != last && g_rc_status.key_hist_n < 16u) {
-            g_rc_status.key_hist[g_rc_status.key_hist_n++] = keys;
-        }
-    }
-
     /* 只有"新按下"才触发，按住不放不重复触发 */
     uint8_t pressed = (uint8_t)(keys & (uint8_t)~previous_keys);
     previous_keys = keys;
     if (pressed == 0u) return;
 
-    /* ---- bit0：遥控(Chassis_Control) ⇄ 循迹(Gray_Scale) ----
-       model 决定控制模式，system 在切模式时统一置为 Active（使能）。
-       切模式立刻清零底盘速度与循迹残留动作，避免继承旧速度。 */
-    if (pressed & RC_KEY_MODE) {
+    /* K3 蓝方、K8 红方。循迹中任一键只退出，避免在路口临时换边。 */
+    const uint8_t track_keys = RC_KEY_TRACK_BLUE | RC_KEY_TRACK_RED;
+    if (pressed & track_keys) {
         Model_t prev = model;
+        if (prev != Gray_Scale && (keys & track_keys) == track_keys) return;
         rc_clear_chassis_cmd();
         if (prev == Arm_Control) {
             (void)Lift_Stop();
@@ -265,18 +194,17 @@ void RC_Key(void)
         if (prev == Gray_Scale) {
             motion            = None;
             finish_locked     = 0u;
-            vision_motion_new = 0u;
             model             = Chassis_Control;
         } else {
+            track_field = (pressed & RC_KEY_TRACK_RED) ? FIELD_RED : FIELD_BLUE;
+            arm_force_fold_request = 1;   /* 先发布收臂请求，再允许底盘进入循迹 */
             model                  = Gray_Scale;
-            arm_force_fold_request = 1;   /* 进循迹：收起龙门（Servo_Control 执行）*/
         }
         system = Active;
         return;
     }
 
-    /* ---- bit3：机械臂(Arm_Control) ⇄ 遥控(Chassis_Control) ----
-       机械臂模式下底盘不动，摇杆只控机械臂。 */
+    /* 机械臂模式下底盘保持静止。 */
     if (pressed & RC_KEY_ARM) {
         Model_t prev = model;
         rc_clear_chassis_cmd();
@@ -287,7 +215,6 @@ void RC_Key(void)
             if (prev == Gray_Scale) {
                 motion            = None;
                 finish_locked     = 0u;
-                vision_motion_new = 0u;
             }
             model = Arm_Control;
         }
@@ -295,27 +222,22 @@ void RC_Key(void)
         return;
     }
 
-    /* ---- bit1：夹爪 加紧 ⇄ 放松（Servo_Control 执行）---- */
     if (pressed & RC_KEY_CLAMP) {
         arm_toggle_clamp_request = 1;
         return;
     }
 
-    /* ---- bit2：龙门 收起 ⇄ 放开（Servo_Control 执行）---- */
     if (pressed & RC_KEY_GANTRY) {
         arm_toggle_gantry_request = 1;
         return;
     }
 }
 
-void RC_chassis(void)
+static void RC_chassis(const RC_Stick *stick)
 {
-    int16_t rx, ry, rw, rs;
-    if (!rc_unpack_stick(&rx, &ry, &rw, &rs)) return;
-
-    float fx = Remote_Control_AxisNorm(rx);     /* 左摇杆 前后 */
-    float fy = Remote_Control_AxisNorm(ry);     /* 右摇杆 左右（平移）*/
-    float fw = Remote_Control_AxisNorm(rw);     /* 左摇杆 左右（转向）*/
+    float fx = Remote_Control_AxisNorm(stick->x);     /* 左摇杆 前后 */
+    float fy = Remote_Control_AxisNorm(stick->y);     /* 右摇杆 左右（平移）*/
+    float fw = Remote_Control_AxisNorm(stick->w);     /* 左摇杆 左右（转向）*/
 
     /* 取反：循迹时车体倒着走，Chassis_decode 正方向和"遥控往前推"相反。
        只写入期望速度，由 Chassis_control 以 5ms(200Hz) 周期叠角度环解算 target_rpm。 */
@@ -329,25 +251,6 @@ void RC_chassis(void)
     rc_cmd_omega = cmd_w;
     taskEXIT_CRITICAL();
 }
-
-void RC_Arm(void)
-{
-    int16_t rx, ry, rw, rs;
-    if (!rc_unpack_stick(&rx, &ry, &rw, &rs)) return;
-
-    Arm_Gantry(rx);     /* 左摇杆 前后 → 000 龙门 */
-    Arm_Clamp (rw);     /* 左摇杆 左右 → 002 夹爪 */
-    Arm_Lift  (rs);     /* 右摇杆 前后 → 001 升降 */
-}
-
-/* ==========================================================================
- * 三段式摇杆曲线
- *
- *   死区(0~110)  低速段(110~300)   中速段(300~600)   高速段(600~1000)
- *   ─────0─────  斜率小(除得多) ── 斜率=原来 ── 斜率大(除得少)──→ 1.0
- *
- *   三段从上一段终点接着算，连续；满杆(1000)严格等于 1.0，顶部不饱和。
- * ========================================================================== */
 
 float Remote_Control_AxisNorm(int16_t v)
 {

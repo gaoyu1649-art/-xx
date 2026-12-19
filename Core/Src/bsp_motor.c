@@ -128,5 +128,3 @@ void Motor_SetSpeed(uint8_t motor_id, float speed)
         Motor_Out(motor_id, 0.0f, duty);
     }
 }
-// Created by Lenovo on 2026/11/16.
-//

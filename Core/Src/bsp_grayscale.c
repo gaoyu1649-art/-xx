@@ -14,5 +14,3 @@ uint8_t Gray_GetState(void)
 
     return Gray;
 }//
-// Created by Lenovo on 2026/11/11.
-//

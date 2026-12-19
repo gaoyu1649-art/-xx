@@ -1,6 +1,3 @@
-//
-// Created by Lenovo on 2026/11/18.
-//
 
 #ifndef CARROTCUP_COMP_IMU_H
 #define CARROTCUP_COMP_IMU_H

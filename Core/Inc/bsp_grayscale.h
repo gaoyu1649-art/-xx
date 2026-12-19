@@ -1,6 +1,3 @@
-//
-// Created by Lenovo on 2026/11/11.
-//
 
 #ifndef CARROTCUP_BSP_GRAYSCALE_H
 #define CARROTCUP_BSP_GRAYSCALE_H

@@ -1,6 +1,3 @@
-//
-// Created by Lenovo on 2026/11/16.
-//
 
 #ifndef __COMP_GRAYSCALE_H
 #define __COMP_GRAYSCALE_H

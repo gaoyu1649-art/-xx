@@ -26,5 +26,3 @@ void Chassis_decode(float vx, float vy, float omega, float *wheel_rpm)
     wheel_rpm[2] = v_r1 * V_TO_RPM;
     wheel_rpm[3] = v_r2 * V_TO_RPM;
 }
-// Created by Lenovo on 2026/11/16.
-//

@@ -36,8 +36,8 @@ extern volatile Servo_t g_arm_state[SERVO_AXIS_COUNT];   /* 三轴快照 */
 
 /* 动作请求（Remote_Control 置位，Servo_Control 执行）*/
 extern volatile bool arm_place_request;           /* 终点放物块：龙门抬起 + 夹爪松开 */
-extern volatile bool arm_toggle_gantry_request;   /* bit4：龙门 收起 ⇄ 放开 */
-extern volatile bool arm_toggle_clamp_request;    /* bit3：夹爪 加紧 ⇄ 放松 */
+extern volatile bool arm_toggle_gantry_request;   /* K5 / bit2：龙门 收起 ⇄ 放开 */
+extern volatile bool arm_toggle_clamp_request;    /* K4 / bit1：夹爪 加紧 ⇄ 放松 */
 extern volatile bool arm_force_fold_request;      /* 切到循迹：强制收起龙门 */
 extern volatile bool servo_busy;
 

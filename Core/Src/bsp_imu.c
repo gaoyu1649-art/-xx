@@ -156,6 +156,3 @@ bool IMU_ReadGyro(int16_t *gx, int16_t *gy, int16_t *gz)
     *gz = (int16_t)((rx_buf[6] << 8) | rx_buf[5]);
     return true;
 }
-//
-// Created by Lenovo on 2026/11/18.
-//
