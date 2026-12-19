@@ -22,7 +22,7 @@ enum {
 
 extern const int clamp_home_position;       /* 夹爪回位兜底 1500 */
 extern const int gantry_up_position;        /* 龙门 放开 1500 */
-extern const int gantry_down_position;      /* 龙门 收起 2450 */
+extern const int gantry_down_position;      /* 龙门 收起 2500 */
 extern const int clamp_open_position;       /* 夹爪 放松 1000 */
 extern const int clamp_close_position;      /* 夹爪 加紧 2200 */
 extern const int clamp_reset_position;      /* 夹爪 上电复位 800 */
@@ -42,7 +42,7 @@ extern volatile bool arm_force_fold_request;      /* 切到循迹：强制收起
 extern volatile bool servo_busy;
 
 void Arm_Init(void);                 /* 设模式 + 下发初始位置 + 读回 */
-void Arm_Gantry_Switch(int target);     // 按键龙门移动
+bool Arm_Gantry_Switch(int target);     /* 已到位或指令发出并完成动作等待 */
 void Arm_Clamp_Switch(int target);      // 按键夹爪移动
 void Arm_RefreshPosition(void);         /* 读回真实位置 + 把 P 夹进机械极限（空闲时调）*/
 void Arm_Gantry(int16_t raw);        /* 左摇杆 前后 → 000 龙门 */

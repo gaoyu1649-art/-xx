@@ -108,7 +108,7 @@ int main(void)
   MX_TIM5_Init();
   MX_TIM8_Init();
   /* USER CODE BEGIN 2 */
-  USART_Vision_StartDMA();  /* 调度器和机械臂自检启动前，先接收路线帧 */
+  USART_Vision_StartDMA();  /* 只启动串口，收臂完成前不接受路线。 */
 
   /* USER CODE END 2 */
 

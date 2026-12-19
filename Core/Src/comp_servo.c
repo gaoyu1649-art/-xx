@@ -194,20 +194,31 @@ void Arm_Init(void)
  * ② 自动动作：移动到目标 P（阻塞）
  * ========================================================================== */
 
-static int Arm_MoveTo(int axis, int target)
+static bool Arm_MoveTo(int axis, int target)
 {
-    if (axis < 0 || axis >= SERVO_AXIS_COUNT) return SERVO_ERR_INIT;
+    if (axis < 0 || axis >= SERVO_AXIS_COUNT) return false;
 
     target = LimitTarget(axis, target);        /* ★ 目标先夹进机械极限 */
 
     int id   = g_servo_params[axis].servo_id;
     int from = ReadNow(axis);
+    /* 上次已完成收臂且这次读回仍在目标位，才跳过重复动作。
+       刚用摇杆移动过时，读回值可能先于机械动作到位。 */
+    if (axis == SERVO_GANTRY && target == gantry_down_position &&
+        from == target && g_arm_state[axis].pos_done == target &&
+        g_arm_state[axis].status == SERVO_OK &&
+        (uint32_t)(HAL_GetTick() - last_stick_ms) >= 300u) {
+        return true;
+    }
     if (from < 0) from = g_arm_state[axis].pos_now;
     if (from < 0) from = target;
 
     int dur = (int)arm_switch_ms;              /* ★ 统一 1000ms，不做时间推算 */
 
-    Servo_RawMove(id, target, dur);
+    if (!Servo_RawMove(id, target, dur)) {
+        g_arm_state[axis].status = SERVO_ERR_POSITION;
+        return false;
+    }
     DelayMs((unsigned)dur + 200u);
 
     int done = ReadNow(axis);
@@ -221,10 +232,10 @@ static int Arm_MoveTo(int axis, int target)
 
     DelayMs((unsigned)arm_refresh_ms);
 
-    return g_arm_state[axis].status;
+    return true;
 }
 
-void Arm_Gantry_Switch(int target) { (void)Arm_MoveTo(SERVO_GANTRY, target); }
+bool Arm_Gantry_Switch(int target) { return Arm_MoveTo(SERVO_GANTRY, target); }
 void Arm_Clamp_Switch (int target) { (void)Arm_MoveTo(SERVO_CLAMP,  target); }
 
 /* ==========================================================================

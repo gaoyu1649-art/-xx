@@ -40,9 +40,16 @@ add_executable(${CMAKE_PROJECT_NAME}
         Core/Src/comp_state.c
         Core/Inc/comp_state.h
         Core/Src/usart_user.c
+        Core/Src/led_show.c
+        Core/Inc/led_show.h
 )
 
 add_subdirectory(cmake/stm32cubemx)
+
+option(CARROTCUP_LED_SHOW "Start the PB15 LED task" ON)
+if(NOT CARROTCUP_LED_SHOW)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CARROTCUP_LED_OFF)
+endif()
 
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
 

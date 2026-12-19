@@ -39,6 +39,7 @@
 #include "usart_user.h"
 #include "bsp_servo.h"
 #include "comp_servo.h"
+#include "led_show.h"
 #include "Remote_Control.h" 
 /* USER CODE END Includes */
 
@@ -82,11 +83,14 @@
 #define RB_MIN_ARC_DEG     240.0f  /* 圆环连续弯道最少净转角（兼容 1 道汇合点 +85° 反拐抵扣后 ~307° > 240°）*/
 #define RB_EXIT_YAW_DEG    352.0f  /* 相对路口竖直朝向的出环净航向阈值（与此前 2 道完美出弯的 -355° 对齐）*/
 #define RB_FLIP_TICKS      150u    /* 触发后强制直行拍数：150 × 5ms = 0.75s */
+#define LIGHT_CORNER_TOL_DEG 15.0f /* 出环后直角弯，左右场均按 90° ± 15° 判断 */
 #define RB_STRAIGHT_DPS    15.0f   /* 低通角速度低于此值（°/s）视为走直线 */
 #define RB_STRAIGHT_TICKS  60u     /* 连续直行 60 拍（0.3s）清零累计转角，防普通弯道误累加 */
 
 /* 遥控底盘航向保持：松开转向摇杆后的惯性稳定窗口（30 × 5ms = 150ms），避免松手回弹 */
 #define RC_YAW_SETTLE_TICKS  30u
+#define RC_VX_STEP           (RC_VX_MAX / 24.0f)  /* 手动满杆约 120 ms 到顶 */
+#define RC_REVERSE_TICKS     10u                   /* 反向前留约 50 ms 零纵向指令 */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -108,6 +112,7 @@ static volatile uint8_t rb_done   = 0u;    /* 1 = 全程唯一环岛已完成，
 static volatile uint8_t searching   = 0u;  /* 1 = 正在丢线兜圈找线 */
 static volatile uint8_t search_done = 0u;  /* 1 = 丢线找线超时已停车 */
 volatile int Arm_ready = 0;              // 上电初始化只跑一次
+static volatile bool gantry_folded;
 volatile int final_check = 0;
 volatile float rc_target_yaw = 0.0f;     /* 遥控航向保持的目标角（度）*/
 
@@ -149,6 +154,22 @@ const osThreadAttr_t Servo_attributes = {
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
+static bool arm_ready_for_route(void)
+{
+  return Arm_ready && !arm_force_fold_request && !servo_busy && gantry_folded &&
+         !arm_toggle_gantry_request && !arm_place_request;
+}
+
+/* 用净转角抵消来回摆动，丢线搜寻时即使转够角度也不启用灯色。 */
+static bool light_corner_complete(float delta, bool on_line, uint8_t *ticks)
+{
+  if (on_line && fabsf(fabsf(delta) - TURN90_DEG) <= LIGHT_CORNER_TOL_DEG) {
+    if (*ticks < FIND_CONFIRM) ++*ticks;
+  } else {
+    *ticks = 0u;
+  }
+  return *ticks >= FIND_CONFIRM;
+}
 
 /* USER CODE END FunctionPrototypes */
 void Chassis_control(void *argument);
@@ -207,7 +228,20 @@ void MX_FREERTOS_Init(void) {
   ServoHandle = osThreadNew(Servo_Control, NULL, &Servo_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
+#ifndef CARROTCUP_LED_OFF
+  /* 灯效只在控制任务空闲时运行，独立静态栈不占用原任务的堆。 */
+  static StaticTask_t led_task;
+  static StackType_t led_stack[256] __attribute__((aligned(8)));
+  const osThreadAttr_t led_attributes = {
+    .name = "LED",
+    .priority = osPriorityLow,
+    .cb_mem = &led_task,
+    .cb_size = sizeof led_task,
+    .stack_mem = led_stack,
+    .stack_size = sizeof led_stack,
+  };
+  (void)osThreadNew(LedShow_Task, NULL, &led_attributes);
+#endif
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -228,7 +262,9 @@ void Chassis_control(void *argument)
 {
   /* USER CODE BEGIN Chassis_control */
   int motion_cnt               = MOTION_ACTION_TICKS; // 路口转向动作持续时间（5ms/拍）
-  static uint16_t rb_flip      = 0;        // 出环强制直行剩余拍数，红灯停车期间暂停
+  static uint16_t rb_flip      = 0;        // 出环强制直行剩余拍数
+  float corner_origin = 0.0f;
+  uint8_t corner_line_ticks = 0u;
   static float last_omega      = 0.0f;
   static float search_dir      = 1.0f;
   static uint8_t search_force  = 0;        // 1 = 强制旋转（即使上一拍在直行）
@@ -247,11 +283,18 @@ void Chassis_control(void *argument)
   float    turn_start_yaw      = 0.0f;     /* 路口开始左/右转时的起始偏航角 */
   float    place_start_yaw     = 0.0f;     /* 终点开始掉头时的起始角 */
   uint32_t red_stop_start_ms   = 0u;       /* 进入红/黄灯停车的起始时刻（ms）*/
+  uint32_t last_light_check_ms = 0u;
+  float manual_vx = 0.0f;
+  uint8_t reverse_hold = 0u;
   bool     red_timed_out       = false;    /* 超时强制放行锁：防同一红/黄灯下一拍再次刹停，收到绿灯后解除 */
   Model_t prev_model = Chassis_Control;
 
   for(;;)
   {
+    if (model != Chassis_Control) {
+      manual_vx = 0.0f;
+      reverse_hold = 0u;
+    }
     /* ---- 非循迹模式：彻底隔离循迹/路口/环岛/终点动作，切出时清残留 ---- */
     if (model != Gray_Scale) {
       if (prev_model == Gray_Scale) {
@@ -264,7 +307,6 @@ void Chassis_control(void *argument)
         turn_fwd_cnt        = 0u;
         red_stop_start_ms   = 0u;
         red_timed_out       = false;
-        USART_Vision_ResetState();
         vx = vy = omega     = 0.0f;
         taskENTER_CRITICAL();
         rb_lock         = 0u;
@@ -292,6 +334,18 @@ void Chassis_control(void *argument)
         cmd_vy = rc_cmd_vy;
         cmd_w  = rc_cmd_omega;
         taskEXIT_CRITICAL();
+
+        /* 只限制手动前后加速。减速、回中和断联归零不走斜坡。 */
+        if (manual_vx * cmd_vx < 0.0f) reverse_hold = RC_REVERSE_TICKS;
+        if (reverse_hold) {
+          reverse_hold--;
+          manual_vx = 0.0f;
+        } else if (fabsf(cmd_vx) > fabsf(manual_vx) + RC_VX_STEP) {
+          manual_vx += (cmd_vx > 0.0f) ? RC_VX_STEP : -RC_VX_STEP;
+        } else {
+          manual_vx = cmd_vx;
+        }
+        cmd_vx = manual_vx;
 
         float out_omega = 0.0f;
 
@@ -357,6 +411,7 @@ void Chassis_control(void *argument)
 
     // 切入循迹模式：完整初始化所有循迹/环岛/终点状态
     if (prev_model != Gray_Scale) {
+      last_light_check_ms = 0u;
       red_stop_start_ms = 0u;
       red_timed_out     = false;
       Gray_Init();
@@ -380,6 +435,7 @@ void Chassis_control(void *argument)
       finish_locked     = 0u;             // 解除终点锁
       roundabout        = 0;              // 环岛触发标志
       rb_flip           = 0;              // 环岛强制直行拍数
+      corner_line_ticks = 0u;
       taskENTER_CRITICAL();
       yaw_angle       = 0.0f;
       rb_yaw_prev     = 0.0f;
@@ -428,16 +484,23 @@ void Chassis_control(void *argument)
     /* 重复红黄灯不续时，超时放行后等绿灯解除防重停锁。 */
     if (vision_light_enabled && !finish_locked) {
       taskENTER_CRITICAL();
+      uint32_t now = HAL_GetTick();
+      uint32_t gap = now - (last_light_check_ms ? last_light_check_ms : vision_stats.gate_ms);
+      if (gap > vision_stats.max_control_gap_ms) vision_stats.max_control_gap_ms = gap;
+      last_light_check_ms = now;
       const uint8_t light = vision_light;
       const bool green = (light == 'r');
       if (green) red_timed_out = false;
 
       if (light == 'e' && motion == None && !red_timed_out) {
-        red_stop_start_ms = HAL_GetTick();
+        red_stop_start_ms = now;
+        vision_stats.stops++;
         motion = Red_Stop;
         system = Inactive;
       } else if (motion == Red_Stop &&
-                 (green || (uint32_t)(HAL_GetTick() - red_stop_start_ms) >= RED_STOP_MAX_MS)) {
+                 (green || (uint32_t)(now - red_stop_start_ms) >= RED_STOP_MAX_MS)) {
+        if (green) vision_stats.green_resumes++;
+        else vision_stats.timeout_resumes++;
         red_timed_out = !green;
         motion = None;
         system = Active;
@@ -448,7 +511,7 @@ void Chassis_control(void *argument)
     /* 先完成模式切换再等待，保证 IMU 校准期间退出循迹也会清掉路线。
        先把四轮目标一起清零，再刹车，避免高优先级 PID 抢占时沿用旧速度。 */
     if (!imu_ready || motion == Red_Stop ||
-        (phase == phase0 && (!Arm_ready || arm_force_fold_request || servo_busy || !vision_route))) {
+        (phase == phase0 && (!arm_ready_for_route() || !vision_route))) {
       taskENTER_CRITICAL();
       for (unsigned i = 0; i < 4; i++) target_rpm[i] = 0.0f;
       taskEXIT_CRITICAL();
@@ -458,6 +521,7 @@ void Chassis_control(void *argument)
       continue;   /* 不消耗起步或出环直行拍数 */
     }
 
+    if (phase == phase0 && !vision_start.depart_ms) vision_start.depart_ms = HAL_GetTick();
     bool exit_near_center_follow = false;
     if (system == Active) {
 
@@ -787,6 +851,9 @@ void Chassis_control(void *argument)
     if (rb_flip) {
       rb_flip--;
       if (rb_flip == 0) {
+        corner_origin = yaw_angle;
+        corner_line_ticks = 0u;
+        vision_stats.straight_end_ms = HAL_GetTick();
         taskENTER_CRITICAL();
         rb_lock         = 0u;
         rb_net          = 0.0f;
@@ -807,6 +874,15 @@ void Chassis_control(void *argument)
         last_omega   = 0.0f;
         Gray_BiasReset();
         phase        = phase2;
+      }
+    } else if (rb_done && phase == phase2 && !finish_locked && !vision_light_enabled) {
+      float delta = yaw_angle - corner_origin;
+      vision_stats.corner_deg = delta;
+      bool on_line = !imu_fault && system == Active && motion == None &&
+                     !searching && !search_done && (gray_state == Middle || exit_near_center_follow) &&
+                     Gray != 0x00u && Gray != 0x1Fu;
+      if (light_corner_complete(delta, on_line, &corner_line_ticks)) {
+        USART_Vision_SetLightEnabled(1u);
       }
     }
 
@@ -848,15 +924,7 @@ void Receive_data(void *argument)
     }
 
     USART_Vision_StartDMA();          // DMA 停了就安全重挂（同时屏蔽 HT 半传输中断）
-
-    if (RC_rx_err) {
-      RC_rx_err = 0u;
-      USART_RC_FrameReset();                       /* 丢掉半帧，从头组帧 */
-      (void)HAL_UART_AbortReceive(&huart5);        /* 把 RxState 强制拉回 READY */
-    }
-    if (huart5.RxState == HAL_UART_STATE_READY) {  /* 接收没挂上就补挂 */
-      (void)HAL_UART_Receive_IT(&huart5, &RC_rx_byte, 1);
-    }
+    USART_Vision_Service(model == Gray_Scale, arm_ready_for_route());
 
     osDelay(2);
   }
@@ -910,12 +978,10 @@ void IMU_read(void *argument)
           if (fabsf(rb_net) >= RB_MIN_ARC_DEG &&
               ((rb_net < 0.0f && rb_yaw_delta <= -RB_EXIT_YAW_DEG) ||
                (rb_net > 0.0f && rb_yaw_delta >=  RB_EXIT_YAW_DEG))) {
-            /* 达标时立即收灯色。到下一次底盘调度前，UART4 可能已收到整批红灯帧。
-               复核运行状态，防止算角度途中被切回遥控，再一起发布出环事件。 */
+            /* 这里只发布出环事件。强制直行结束后另算直角弯。 */
             taskENTER_CRITICAL();
             if (model == Gray_Scale && system == Active && motion == None &&
                 !finish_locked && phase == phase1 && !rb_done && !rb_lock) {
-              USART_Vision_SetLightEnabled(1u);
               rb_lock         = 1u;
               rb_net          = 0.0f;
               rb_straight_cnt = 0u;
@@ -980,7 +1046,6 @@ void PID_control(void *argument)
 void Servo_Control(void *argument)
 {
   /* USER CODE BEGIN Servo_Control */
-  static bool gantry_folded = false;   /* false = 放开(1500)，true = 收起(2450) */
   static bool clamp_closed  = false;   /* false = 放松(1000)，true = 加紧(2200) */
   static uint32_t last_refresh_ms = 0; /* 上次读回真实位置的时刻 */
 
@@ -1002,17 +1067,16 @@ void Servo_Control(void *argument)
     if (arm_force_fold_request) {
       servo_busy = true;                       /* 先置忙，再清请求，避免底盘在两次赋值之间抢跑 */
       arm_force_fold_request = 0;
-      Arm_Gantry_Switch(gantry_down_position);
+      gantry_folded = Arm_Gantry_Switch(gantry_down_position);
       servo_busy = false;
-      gantry_folded = true;
     }
 
     /* ---- ② 龙门 收起 ⇄ 放开（K5 / bit2）---- */
     if (arm_toggle_gantry_request) {
-      arm_toggle_gantry_request = 0;
-      gantry_folded = !gantry_folded;
       servo_busy = true;
-      Arm_Gantry_Switch(gantry_folded ? gantry_down_position : gantry_up_position);
+      arm_toggle_gantry_request = 0;
+      bool fold = !gantry_folded;
+      gantry_folded = Arm_Gantry_Switch(fold ? gantry_down_position : gantry_up_position) && fold;
       servo_busy = false;
     }
 

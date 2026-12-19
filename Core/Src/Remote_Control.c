@@ -67,7 +67,7 @@ static void rc_stop_all(void)
 
 /* 解包摇杆帧 DATA（8 字节 = 4 个 int16 LE）。
    任一轴越界 → 整帧作废（防止错位半帧被当成有效数据）。*/
-static bool rc_unpack_stick(RC_Stick *stick)
+static bool rc_unpack_stick(RC_Stick *stick, uint32_t received_ms)
 {
     const uint8_t *d = rc_snap + 4;
 
@@ -78,10 +78,13 @@ static bool rc_unpack_stick(RC_Stick *stick)
 
     if (!rc_axis_valid(ax) || !rc_axis_valid(ay) ||
         !rc_axis_valid(aw) || !rc_axis_valid(as)) {
+        rc_diag.bad_axes++;
         return false;
     }
 
-    last_stick_ok_ms = HAL_GetTick();
+    last_stick_ok_ms = received_ms;
+    rc_diag.last_stick_ms = received_ms;
+    rc_diag.sticks++;
     stick_timed_out  = false;
 
     *stick = (RC_Stick){ax, ay, aw, as};
@@ -94,7 +97,7 @@ void Remote_Control_Start(void)
     last_frame_ms = 0u;
     previous_keys    = 0u;
     last_stick_ok_ms = 0u;
-    stick_timed_out  = false;
+    stick_timed_out  = true;
 
     model      = Chassis_Control;
     system     = Active;
@@ -102,13 +105,29 @@ void Remote_Control_Start(void)
     USART_User_Start();      /* 启动 UART5 单字节中断接收 */
 }
 
+static void rc_record_timeout(void)
+{
+    taskENTER_CRITICAL();
+    uint32_t now = HAL_GetTick();
+    rc_diag.timeout_ms = now;
+    rc_diag.byte_age_ms = now - rc_diag.last_byte_ms;
+    rc_diag.stick_age_ms = now - rc_diag.last_stick_ms;
+    taskEXIT_CRITICAL();
+}
+
 void RC_Judge(void)
 {
+    static uint32_t last_run;
     uint32_t now = HAL_GetTick();
+    uint32_t gap = now - last_run;
+    if (last_run && gap > rc_diag.rx_max_gap_ms) rc_diag.rx_max_gap_ms = gap;
+    last_run = now;
 
     if (rc_connected &&
         (uint32_t)(now - last_frame_ms) >= RC_LINK_TIMEOUT_MS) {
 
+        rc_diag.link_timeouts++;
+        rc_record_timeout();
         rc_connected = false;
         previous_keys    = 0u;
         last_stick_ok_ms = 0u;
@@ -120,9 +139,10 @@ void RC_Judge(void)
     /* 心跳仍在也要独立检查摇杆超时。 */
     if (rc_connected &&
         !stick_timed_out &&
-        last_stick_ok_ms != 0u &&
         (uint32_t)(now - last_stick_ok_ms) >= RC_LINK_TIMEOUT_MS) {
 
+        rc_diag.stick_timeouts++;
+        rc_record_timeout();
         stick_timed_out = true;
         if (model == Chassis_Control || model == Arm_Control) {
             rc_stop_all();
@@ -134,11 +154,18 @@ void RC_Judge(void)
     /* 在临界区内取走整帧，避免被中断覆盖。 */
     uint8_t n;
     taskENTER_CRITICAL();
+    uint32_t received_ms = RC_frame_ms;
     n = RC_len;
     if (n > (uint8_t)RC_FRAME_MAX) n = (uint8_t)RC_FRAME_MAX;
     memcpy(rc_snap, (const void *)RC_message, n);
     RC_ready = 0u;
     taskEXIT_CRITICAL();
+
+    /* 自检或任务被延迟后，过期的动作不再执行，也不刷新保活。 */
+    if ((uint32_t)(HAL_GetTick() - received_ms) >= RC_LINK_TIMEOUT_MS) {
+        rc_diag.stale++;
+        return;
+    }
 
     uint8_t cmd = rc_snap[3];
     uint8_t len = rc_snap[2];
@@ -152,7 +179,7 @@ void RC_Judge(void)
     switch (cmd) {
         case RC_CMD_STICK: {
             RC_Stick stick;
-            if (!rc_unpack_stick(&stick)) return;
+            if (!rc_unpack_stick(&stick, received_ms)) return;
             if (model == Chassis_Control) {
                 RC_chassis(&stick);
             } else if (model == Arm_Control) {
@@ -170,7 +197,7 @@ void RC_Judge(void)
         default:
             return;
     }
-    last_frame_ms = now;
+    last_frame_ms = received_ms;
     rc_connected = true;
     if (cmd == RC_CMD_KEY) RC_Key(rc_snap[4]);
 }
@@ -192,10 +219,12 @@ static void RC_Key(uint8_t keys)
             (void)Lift_Stop();
         }
         if (prev == Gray_Scale) {
+            USART_Vision_ResetState();
             motion            = None;
             finish_locked     = 0u;
             model             = Chassis_Control;
         } else {
+            USART_Vision_PrepareRoute();
             track_field = (pressed & RC_KEY_TRACK_RED) ? FIELD_RED : FIELD_BLUE;
             arm_force_fold_request = 1;   /* 先发布收臂请求，再允许底盘进入循迹 */
             model                  = Gray_Scale;
@@ -213,6 +242,7 @@ static void RC_Key(uint8_t keys)
             model = Chassis_Control;
         } else {
             if (prev == Gray_Scale) {
+                USART_Vision_ResetState();
                 motion            = None;
                 finish_locked     = 0u;
             }

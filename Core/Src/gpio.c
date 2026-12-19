@@ -63,7 +63,7 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
   HAL_GPIO_Init(IMU_CS_ACC_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin Output Level : PB12~PB15（旧板电机 DIR，现已不用，保持低）*/
+  /* PB12~PB14 保持低，PB15 在灯带任务接管前拉低。 */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_14|GPIO_PIN_15, GPIO_PIN_RESET);
 
   /*Configure GPIO pins : S5_Pin S4_Pin  （新板都在 GPIOC：PC4 / PC5）*/

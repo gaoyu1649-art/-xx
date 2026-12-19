@@ -4,7 +4,7 @@
 #include "comp_PID.h"
 #include "tim.h"
 
-#define MOTOR_MAX_DUTY    80.0f
+#define MOTOR_MAX_DUTY    75.0f
 #define MIN_DUTY          10.0f
 #define MAG_DEAD          7.0f      // 速度死区
 
@@ -107,9 +107,6 @@ void Motor_SetSpeed(uint8_t motor_id, float speed)
 {
     if ((motor_id < 1u) || (motor_id > 4u)) return;         // 越界保护
 
-    if (speed >  MOTOR_MAX_DUTY) speed =  MOTOR_MAX_DUTY;   // 转速上限
-    if (speed < -MOTOR_MAX_DUTY) speed = -MOTOR_MAX_DUTY;
-
     speed *= (float)k_dir_sign[motor_id];                   // 方向修正
 
     float mag = (speed >= 0.0f) ? speed : -speed;
@@ -119,8 +116,9 @@ void Motor_SetSpeed(uint8_t motor_id, float speed)
         return;
     }
 
-    // 慢衰减：duty 从MIN_DUTY线性放大到 100%
+    // 起步补偿后再限幅，正反转共用同一上限，双高刹车不受影响。
     float duty = MIN_DUTY + mag * (100.0f - MIN_DUTY) / 100.0f;
+    if (duty > MOTOR_MAX_DUTY) duty = MOTOR_MAX_DUTY;
 
     if (speed > 0.0f) {
         Motor_Out(motor_id, duty, 0.0f);
