@@ -3,6 +3,7 @@
 #include "main.h"
 #include "FreeRTOS.h"
 #include "cmsis_os.h"
+#include "comp_state.h"
 #include "usart_user.h"
 
 /* ---- 灯带/分区基础参数 ---- */
@@ -357,8 +358,12 @@ static void led_bus_init(void)
   DMA1_Channel5->CMAR = (uint32_t)tx;
 }
 
-static void send_frame(uint32_t elapsed_ms)
+static void send_frame(uint32_t elapsed_ms, bool show)
 {
+  /* 灯带会保持末帧。进入循迹先发全黑，成功后停刷，传输失败则重试。 */
+  static bool off_frame_sent;
+  if (!show && off_frame_sent && !(DMA1->ISR & DMA_ISR_TEIF5)) return;
+
   /* 不抢写 DMA 缓冲。传输错误时从下一整帧重新同步。 */
   if ((SPI2->SR & SPI_SR_BSY) ||
       (DMA1_Channel5->CNDTR && !(DMA1->ISR & DMA_ISR_TEIF5))) {
@@ -369,11 +374,13 @@ static void send_frame(uint32_t elapsed_ms)
   DMA1_Channel5->CCR &= ~DMA_CCR_EN;
   DMA1->IFCR = DMA_IFCR_CGIF5;
 
-  render_show(elapsed_ms);
+  if (show) render_show(elapsed_ms);
+  else clear_buf();
   encode_frame();
   DMA1_Channel5->CNDTR = sizeof tx;
   __DMB();
   DMA1_Channel5->CCR |= DMA_CCR_EN;
+  off_frame_sent = !show;
 }
 
 void LedShow_Task(void *argument)
@@ -386,12 +393,15 @@ void LedShow_Task(void *argument)
     uint32_t now = HAL_GetTick();
     if (now - last > rc_diag.led_max_gap_ms) rc_diag.led_max_gap_ms = now - last;
     last = now;
+    const Model_t mode = model;
+    const bool show = mode == Chassis_Control || mode == Arm_Control;
+    if (!show) start = now;
     uint32_t elapsed = now - start;
     if (elapsed >= SHOW_TOTAL_MS) {
       start += (elapsed / SHOW_TOTAL_MS) * SHOW_TOTAL_MS;
       elapsed %= SHOW_TOTAL_MS;
     }
-    send_frame(elapsed);
+    send_frame(elapsed, show);
     osDelay(pdMS_TO_TICKS(FRAME_MS));
   }
 }
