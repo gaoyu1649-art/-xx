@@ -34,7 +34,7 @@
 
 #define RC_DEADZONE         110      /* 摇杆死区 */
 
-#define RC_VX_MAX           0.15f    /* 满杆前后（取反前）*/
+#define RC_VX_MAX           0.30f    /* 满杆前后（取反前）*/
 #define RC_VY_MAX           0.15f    /* 满杆平移（取反前）*/
 #define RC_W_MAX            1.20f    /* 满杆转向（取反后）*/
 

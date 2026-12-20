@@ -4,7 +4,7 @@
 #include "comp_PID.h"
 #include "tim.h"
 
-#define MOTOR_MAX_DUTY    80.0f
+#define MOTOR_MAX_DUTY    75.0f
 #define MIN_DUTY          10.0f
 #define MAG_DEAD          7.0f      // 速度死区
 

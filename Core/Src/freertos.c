@@ -40,6 +40,7 @@
 #include "bsp_servo.h"
 #include "comp_servo.h"
 #include "Remote_Control.h" 
+#include "rgb_police_show.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -49,7 +50,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define RED_STOP_MAX_MS   5000u  // 红/黄灯停车固定保底上限：进入停车满 5 秒强制放行（收到绿灯可提前放行）
+#define RED_STOP_MAX_MS   5000u   // 红黄灯停车固定保底上限：进入停车满 5 秒强制放行
 #define WHITE_DEBOUNCE    4       // 确认丢线防抖
 #define SEARCH_OMEGA      2.5f
 #define K_Y               0.08f   // 横移速度随拐弯幅度改变
@@ -59,7 +60,7 @@
 #define EXIT_STRAIGHT_CORRECTION_SCALE 1.0f  // 出环后直道近中心小误差的横移/转向倍率
 
 /* ★ phase1（路口正常行驶）朝 yaw_raw 修正航向的比例控制 */
-#define PHASE1_OMEGA       1.0f   // 转向限幅
+#define PHASE1_OMEGA       1.0f    // 转向限幅
 #define PHASE1_YAW_DEAD    15.0f   // 误差小于它就直行，防止来回抖
 
 /* ★ phase2（终点）：先原地转 PLACE_TURN_DEG 度，再倒车，再放物块 */
@@ -81,7 +82,7 @@
 /* 用连续弯道净转角确认入环，再用相对路口的航向判断出口。 */
 #define RB_MIN_ARC_DEG     240.0f  /* 圆环连续弯道最少净转角（兼容 1 道汇合点 +85° 反拐抵扣后 ~307° > 240°）*/
 #define RB_EXIT_YAW_DEG    352.0f  /* 相对路口竖直朝向的出环净航向阈值（与此前 2 道完美出弯的 -355° 对齐）*/
-#define RB_FLIP_TICKS      150u    /* 触发后强制直行拍数：150 × 5ms = 0.75s */
+#define RB_FLIP_TICKS      150u    /* 触发后强制直行拍数 */
 #define RB_STRAIGHT_DPS    15.0f   /* 低通角速度低于此值（°/s）视为走直线 */
 #define RB_STRAIGHT_TICKS  60u     /* 连续直行 60 拍（0.3s）清零累计转角，防普通弯道误累加 */
 
@@ -107,9 +108,9 @@ static volatile uint8_t rb_lock   = 0u;    /* 1 = 已触发；由 Chassis_contro
 static volatile uint8_t rb_done   = 0u;    /* 1 = 全程唯一环岛已完成，锁死防二次误触发 */
 static volatile uint8_t searching   = 0u;  /* 1 = 正在丢线兜圈找线 */
 static volatile uint8_t search_done = 0u;  /* 1 = 丢线找线超时已停车 */
-volatile int Arm_ready = 0;              // 上电初始化只跑一次
+volatile int Arm_ready = 0;                /* 上电初始化只跑一次 */
 volatile int final_check = 0;
-volatile float rc_target_yaw = 0.0f;     /* 遥控航向保持的目标角（度）*/
+volatile float rc_target_yaw = 0.0f;       /* 遥控航向保持的目标角（度）*/
 
 /* USER CODE END Variables */
 osThreadId_t Chassis_controlHandle;
@@ -146,6 +147,13 @@ const osThreadAttr_t Servo_attributes = {
   .stack_size = 512 * 4,               /* 2 KB：Arm_Init / ServoBus_Query 有 ~200B 局部数组 */
   .priority = (osPriority_t) osPriorityNormal,
 };
+/* Definitions for RgbShow（警灯灯效，最低优先级，SPI2+DMA 发送不阻塞）*/
+osThreadId_t RgbShowHandle;
+const osThreadAttr_t RgbShow_attributes = {
+  .name = "RgbShow",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityLow,
+};
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
@@ -169,6 +177,7 @@ void MX_FREERTOS_Init(void) {
   Encoder_Init();
   Motor_Brake();
   Servo_BusInit();
+  RgbPoliceShow_Init();   /* 警灯：SPI2_MOSI 在 PB15（只改 PB15 为复用）*/
 
   /* USER CODE END Init */
 
@@ -205,6 +214,9 @@ void MX_FREERTOS_Init(void) {
 
   /* 舵机 / 机械臂一次性动作任务 */
   ServoHandle = osThreadNew(Servo_Control, NULL, &Servo_attributes);
+
+  /* 警灯灯效（一直循环播放）*/
+  RgbShowHandle = osThreadNew(RgbPoliceShow_Task, NULL, &RgbShow_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -468,9 +480,7 @@ void Chassis_control(void *argument)
           searching   = 0;
           search_force = 0;
           search_done = 0;
-          /* ★ 直角窗口（wait_cnt > 0）还没过期时不能清提示：
-             0x1C/0x07 之后车常会再压到几拍正常线，
-             一旦在这里清掉，真正丢线时就没有转弯方向了 → 冲过直角 */
+          /* 直角窗口（wait_cnt > 0）还没过期清提示 */
           if (wait_cnt == 0) search_hint = 0;
           find_cnt    = 0;
         } else if (find_cnt < FIND_CONFIRM) {
@@ -661,6 +671,7 @@ void Chassis_control(void *argument)
 
     // 路口 / 终点动作（仅在 Gray_Scale 内执行）
     if (motion != None) {
+
       system = Inactive;             // 动作期间不走循迹
 
       if (motion == Left || motion == Right) {
@@ -713,7 +724,7 @@ void Chassis_control(void *argument)
               start_pad_clear_cnt++;
               if (start_pad_clear_cnt >= 4u) {
                 start_pad_clear_cnt = 0u;
-                Gray_Init();             /* 内部同时将 motion 置为 None */
+                Gray_Init();             // 内部同时将 motion 置为 None
                 motion_cnt = MOTION_ACTION_TICKS;
                 system     = Active;
               }
@@ -726,27 +737,27 @@ void Chassis_control(void *argument)
 
           if (!imu_fault && turned >= (PLACE_TURN_DEG - PLACE_YAW_TOL)) {
             motion     = Backward;
-            motion_cnt = PLACE_BACK_TICKS;           // 固定倒车时长
-            omega      = 0.0f;                       // 立刻切换倒车速度，避免多转一拍
+            motion_cnt = PLACE_BACK_TICKS;           // 倒车时长
+            omega      = 0.0f;
             vx         = -0.05f;
             vy         = 0.0f;
           } else if (motion_cnt <= 0) {
             if (!imu_fault && turned >= PLACE_FALLBACK_DEG) {
-              /* 已转过绝大部分角度（如低电量略差几度）→ 允许进倒车放物块 */
+              /* 已转过绝大部分角度，允许进倒车放物块 */
               motion     = Backward;
               motion_cnt = PLACE_BACK_TICKS;
               omega      = 0.0f;
               vx         = -0.05f;
               vy         = 0.0f;
             } else {
-              /* 真正掉头失败（未转满 120° 或 IMU 故障）→ 急停锁死，禁止盲目倒车错放物块 */
+              /* 掉头失败（未转满 120° 或 IMU 故障）→ 急停锁死 */
               motion_cnt = MOTION_ACTION_TICKS;
               Motor_Brake();
               motion     = None;
               system     = Inactive;
             }
           } else {
-            /* 固定单向旋转，避免 ±180° 边界跳变起步抖动 */
+            /* 固定单向旋转，避免抖动 */
             omega = -PLACE_OMEGA;
             vx    = 0.0f;
             vy    = 0.0f;
@@ -760,7 +771,7 @@ void Chassis_control(void *argument)
         if (motion_cnt <= 0) {
           motion_cnt = MOTION_ACTION_TICKS;
           if (motion == Backward) {
-            /* 倒车结束 → 结算放物块；保持失能与 finish_locked，否则门一开 phase2 会重新触发掉头 */
+            /* 倒车结束 → 结算放物块；保持失能与 finish_locked */
             final_check = 1;
             Motor_Brake();
             motion = None;
@@ -986,12 +997,7 @@ void Servo_Control(void *argument)
 
   for (;;) {
 
-    if (!Arm_ready) {                      // 等舵机自己的"上电自启动"结束
-      /* ⚠️ 舵机内部有启动位置（协议 #000PCSD!，默认 1500）：
-             上电后它【自己】会转到 1500，不需要 MCU 发指令。
-             如果这期间我们在发运动帧，两边会互相打断 →
-             表现为"龙门和夹爪一起动、一卡一卡、夹爪到不了目标"。
-             实测 350ms 远远不够，必须等它走完。 */
+    if (!Arm_ready) {                          // 等舵机自己的"上电自启动"结束
       osDelay(2500);
       Arm_Init();
       Arm_ready = 1;

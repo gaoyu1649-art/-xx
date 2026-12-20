@@ -64,6 +64,7 @@ extern void xPortSysTickHandler(void);
 extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart4;
 extern DMA_HandleTypeDef hdma_uart4_rx;
+extern DMA_HandleTypeDef hdma_spi2_tx;      /* 警灯 WS2812：SPI2_TX = DMA1_Channel5 */
 extern UART_HandleTypeDef huart5;
 extern void Servo_USART2_IRQHandler(void);   /* zx.c：舵机总线接收 */
 extern DMA_HandleTypeDef hdma_adc1;
@@ -219,6 +220,12 @@ void UART4_IRQHandler(void)
 void DMA2_Channel3_IRQHandler(void)
 {
   HAL_DMA_IRQHandler(&hdma_uart4_rx);
+}
+
+/* 警灯 WS2812：SPI2_TX 的 DMA（DMA1_Channel5）*/
+void DMA1_Channel5_IRQHandler(void)
+{
+  HAL_DMA_IRQHandler(&hdma_spi2_tx);
 }
 
 /* USER CODE BEGIN 1 */

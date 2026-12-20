@@ -40,6 +40,8 @@ add_executable(${CMAKE_PROJECT_NAME}
         Core/Src/comp_state.c
         Core/Inc/comp_state.h
         Core/Src/usart_user.c
+        Core/Src/rgb_police_show.c
+        Core/Inc/rgb_police_show.h
 )
 
 add_subdirectory(cmake/stm32cubemx)
