@@ -480,6 +480,7 @@ uint8_t USART_Vision_TrySelectRoute(uint32_t now_ms)
     __set_PRIMASK(mask);
     return route;
 }
+
 /* 调用方置 vision_tx_busy 后立刻发；回调只清忙标志，不在 ISR 中阻塞。 */
 static bool vision_send_command(uint8_t cmd)
 {

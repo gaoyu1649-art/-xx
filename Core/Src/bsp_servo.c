@@ -16,10 +16,6 @@ typedef struct {
 
 volatile uint32_t ck_tj[4];
 volatile CkJl ck_jl[SERVO_AXIS_COUNT][3]; // 每轴的模式、位置、停止查询
-volatile int ck_tan[5][3];
-volatile uint8_t ck_tan_bm[32];
-volatile uint32_t ck_tan_jd;
-volatile bool ck_tan_wc;
 
 #ifdef STM32F103xE
 static volatile uint16_t ck_hf[256];

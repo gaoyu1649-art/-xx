@@ -428,7 +428,7 @@ void Chassis_control(void *argument)
     // 环岛动作（全程唯一环岛：仅在 phase1 陀螺仪转满一圈后强制直行出弯，并彻底清理残留）
     if (roundabout) {
       roundabout = 0;
-      if (motion == None && !finish_locked && phase == phase1 && !rb_done) {
+      if (motion == None && phase == phase1 && !rb_done) {
         rb_flip      = RB_FLIP_TICKS;          /* 启动 N 拍强制直行 */
         rb_done      = 1u;                     /* 唯一环岛已完成，锁死防二次误触发 */
         searching    = 0u;
@@ -453,7 +453,7 @@ void Chassis_control(void *argument)
     }
 
     /* 红/绿灯：红黄单帧即停（一轮只停一次）；绿灯两帧确认(<=1500ms)提前放行；红灯停满 7s 兜底。 */
-    if (vision_light_enabled && !finish_locked) {
+    if (vision_light_enabled) {
       taskENTER_CRITICAL();
       const uint32_t now = HAL_GetTick();
       const uint8_t light = vision_light;
@@ -822,7 +822,7 @@ void Chassis_control(void *argument)
         rb_straight_cnt = 0u;
         taskEXIT_CRITICAL();
       }
-      if (motion == None && !finish_locked && gray_state != All_Black) {
+      if (motion == None && gray_state != All_Black) {
         omega        = 0.0f;
         vx           = 0.1f;
         vy           = 0.0f;
@@ -851,7 +851,7 @@ void Chassis_control(void *argument)
       float rpm[4];
       /* 只缩放最终轮速目标：前进速度、原始循迹量和失线找线阈值保持不变。 */
       const bool damp_exit_straight = exit_near_center_follow && phase == phase2 && rb_done &&
-          rb_flip == 0u && motion == None && system == Active && !finish_locked &&
+          rb_flip == 0u && motion == None && system == Active &&
           !searching && wait_cnt == 0u && search_hint == 0;
       const float correction_scale = damp_exit_straight ? EXIT_STRAIGHT_CORRECTION_SCALE : SPEED_SCALE;
       Chassis_decode(vx * SPEED_SCALE, vy * correction_scale, omega * correction_scale, rpm);
@@ -920,7 +920,7 @@ void IMU_read(void *argument)
       rb_yaw_delta = yaw_angle - rb_yaw_origin;
 
       if (model == Gray_Scale && system == Active && motion == None &&
-          !finish_locked && phase == phase1 && rb_done == 0u) {
+          phase == phase1 && rb_done == 0u) {
         if (gray_state != All_Black && !search_done &&
             (gray_state != All_White || !searching || fabsf(rb_net) >= 45.0f)) {
           rb_net += d;
@@ -943,7 +943,7 @@ void IMU_read(void *argument)
                后续 90°±15° 直角确认（light_corner_complete）后才由底盘调度收。 */
             taskENTER_CRITICAL();
             if (model == Gray_Scale && system == Active && motion == None &&
-                !finish_locked && phase == phase1 && !rb_done) {
+                phase == phase1 && !rb_done) {
               rb_net          = 0.0f;
               rb_straight_cnt = 0u;
               roundabout      = 1u;
