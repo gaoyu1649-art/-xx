@@ -86,8 +86,6 @@
 #define RB_STRAIGHT_TICKS  60u     /* 连续直行 60 拍（0.3s）清零累计转角，防普通弯道误累加 */
 #define LIGHT_CORNER_TOL_DEG 15.0f /* 出环后直角弯：90° ± 15° */
 
-/* 遥控底盘航向保持：松开转向摇杆后的惯性稳定窗口（30 × 5ms = 150ms），避免松手回弹 */
-#define RC_YAW_SETTLE_TICKS  30u
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/

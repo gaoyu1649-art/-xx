@@ -207,10 +207,7 @@ static void RC_Key(uint8_t keys)
             model             = Chassis_Control;
         } else {
             const uint32_t now = HAL_GetTick();
-            if (!USART_Vision_ReadyFresh(now)) {
-                USART_Vision_NoteReadyReject(now);
-                return;
-            }
+            if (!USART_Vision_ReadyFresh(now)) return;   /* READY 过期/未锁存：这次按键不算 */
             const uint8_t route = USART_Vision_TrySelectRoute(now);  /* 冻结 5 槽数字窗并选路 */
             if (route == 0u) return;               /* 未满/过期/无多数：这次按键不算 */
             track_field = (pressed & RC_KEY_TRACK_RED) ? FIELD_RED : FIELD_BLUE;

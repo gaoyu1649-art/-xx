@@ -59,6 +59,9 @@
 
 #define RC_SLOPE_HIGH       ((1.0f - RC_Y_AT_SEG2_END) / (float)RC_SEG3_WIDTH * RC_HIGH_GAIN)
 
+/* 遥控底盘航向保持：松开转向摇杆后的惯性稳定窗口（30 × 5ms = 150ms），避免松手回弹 */
+#define RC_YAW_SETTLE_TICKS  30u
+
 /* 一帧摇杆数据：四个轴 -1000 ~ +1000 */
 typedef struct {
     int16_t x, y, w, s;

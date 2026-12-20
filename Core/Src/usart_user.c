@@ -8,6 +8,53 @@
 #include "comp_state.h"
 #include "comp_servo.h"
 
+/* ============================================================================
+ * 视觉模块（usart_user.c）—— 所有视觉相关逻辑都在本文件
+ * UART4 115200 8N1：TX 发给 MaixCAM（命令），RX 收它的结果帧。
+ *
+ * 【函数地图】
+ * 一、收帧（中断路径）
+ *   USART_Vision_StartDMA()        重挂 UART4 RX+DMA(IDLE)（Receive_data 每2ms 也会重试）
+ *   HAL_UARTEx_RxEventCallback()   DMA IDLE 回调 → 逐字节交 vision_receive_byte()
+ *   vision_receive_byte()          组帧 AA 类别 信息 0D → vision_accept_frame(cat,info)
+ *   vision_accept_frame()          按类别分派：数字 / unknown / READY / ACK / RESET_ACK / 灯色
+ *
+ * 二、数字窗（选路）
+ *   DigitWindow_Push()             进 5 槽（左旧右新；'0'=unknown 占位，不投票）
+ *   DigitWindow_Select()           5 槽全满、年龄≤700ms、n/w/h 任一≥3 票 → 返回路线
+ *   USART_Vision_TrySelectRoute()  按 K3/K8 时冻结快照 → 成功写 vision_route
+ *
+ * 三、握手（vision_stage: IDLE → STARTING → RUNNING）
+ *   USART_Vision_BeginStart()      选路成功后 → STARTING
+ *   USART_Vision_Service()         每2ms 调度：STARTING 发 S（100ms 重发，1s 超时）
+ *                                  IDLE 且 vision_reset_needed → 发 N（200ms 重发）
+ *   vision_send_command()          组命令帧 IT 发送：Vision_PackCommand（CRC16 + 转义）
+ *   HAL_UART_TxCpltCallback()      N 发完 → 开 epoch 计时，等 RESET_ACK（450ms 兜底）
+ *   vision_confirm_start()/fail()  收到 ACK/灯色 → RUNNING；1s 超时 → IDLE
+ *   USART_Vision_ReadyFresh()      按 K3/K8 前检查：近 700ms 内收到过 READY
+ *
+ * 四、复位同步（N 命令）
+ *   USART_Vision_RequestResync()   上电 / 退出循迹 / START 超时 → 清状态并请求发 N
+ *   vision_begin_recovery_locked() 空闲时收到旧 ACK/灯色 → 相机还在 LIGHT，请求发 N
+ *   vision_epoch_open 等三个变量  N 之后的新 epoch 门：等 RESET_ACK 或 450ms 兜底，
+ *                                  之后还要先收到新的有效 digit 才接受 READY
+ *
+ * 五、灯色
+ *   USART_Vision_SetLightEnabled() freertos 在出环+直角确认后才置 1（置1=开始收灯色）
+ *   vision_accept_frame()          只有 RUNNING 且 enabled 时才接受 'e'/'r'
+ *   Vision_GreenReleaseConfirmed() 绿灯两帧（间隔≤1500ms）才确认放行；红黄单帧在 freertos 里
+ *   Vision_GreenFilterReset()      进入新一轮循迹时，把绿灯确认的序号基线对齐
+ *
+ * 六、LED 绿色状态（led_show.c 用）
+ *   USART_Vision_StatusGreenActive()  数字+READY 已锁存且还没开始过自动 → 绿灯闪
+ *
+ * 【帧格式速记】
+ *   视觉 → 电控：AA 31 xx 0D 数字(n=1/w=2/h=3)、AA 30 30 0D unknown、
+ *                AA 33 52 0D READY、AA 33 41 0D START_ACK、AA 33 4E 0D RESET_ACK、
+ *                AA 32 65 0D 红/黄 e、AA 32 72 0D 绿 r
+ *   电控 → 视觉：S = AA 55 01 53 40 1D 0D（开始灯色识别）
+ *                N = AA 55 01 4E 80 14 0D（复位到数字识别）
+ * ========================================================================== */
 #define RX_BUF_SIZE 100u
 
 static volatile uint8_t vision_message[RX_BUF_SIZE];
@@ -17,9 +64,8 @@ volatile uint8_t vision_light;
 volatile VisionStartTiming vision_start;
 volatile VisionLightStats vision_stats;
 
-/* 视觉逻辑全部在本文件内（数字窗/灯票/握手）。以下状态只在 UART4 ISR 或关中断的任务路径访问。 */
+/* 视觉逻辑全部在本文件内（数字窗/握手/灯色）。以下状态只在 UART4 ISR 或关中断的任务路径访问。 */
 static volatile DigitWindow vision_digit_window;
-static LightVote vision_light_vote;
 static volatile bool vision_reset_needed;
 static volatile bool vision_epoch_open;          /* 已确认/兜底进入 N 后的新 epoch，允许接收首个有效 digit */
 static volatile bool vision_epoch_wait_started;  /* 首个 N 已发完，等待 RESET_ACK 或兼容旧相机的兜底超时 */
@@ -113,7 +159,7 @@ static void rc_rx_byte_in(uint8_t byte)
     }
 }
 
-/* ================= 视觉纯逻辑（原 comp_mission.c 搬入 usart_user 模块） ================= */
+/* ================= 视觉核心：状态变量 / 数字窗 / 绿灯确认 / 握手命令 ================= */
 volatile VisionStage_t vision_stage = VISION_IDLE;
 static volatile uint8_t vision_valid_digit_seen = 0u;
 static volatile uint8_t vision_ready_latched = 0u;
@@ -125,6 +171,7 @@ bool USART_Vision_StatusGreenActive(void)
     return vision_valid_digit_seen && vision_ready_latched && !vision_ever_started;
 }
 
+/* 握手成功（收到 START_ACK 或 STARTING 期间看到有效灯色）→ RUNNING。*/
 static bool vision_confirm_start(uint32_t now_ms)
 {
     (void)now_ms;
@@ -134,6 +181,7 @@ static bool vision_confirm_start(uint32_t now_ms)
     return true;
 }
 
+/* START 等 1s 超时 → 回 IDLE（调用者随后会发 N 恢复）。*/
 static bool vision_start_fail(uint32_t now_ms)
 {
     (void)now_ms;
@@ -151,6 +199,7 @@ bool USART_Vision_BeginStart(void)
     return true;
 }
 
+/* 绿灯确认滤波器复位：进入新一轮循迹时，把序号基线对齐到当前 vision_stats.green。*/
 void Vision_GreenFilterReset(VisionGreenFilter_t *filter, uint32_t green_seq)
 {
     if (filter == NULL) return;
@@ -159,6 +208,7 @@ void Vision_GreenFilterReset(VisionGreenFilter_t *filter, uint32_t green_seq)
     filter->hits = 0u;
 }
 
+/* 至少两帧有效 'r'（间隔≤1500ms）才返回 true；夹在中间的 unknown 不累加也不清零。*/
 bool Vision_GreenReleaseConfirmed(VisionGreenFilter_t *filter, uint8_t light,
                                   uint32_t green_seq, uint32_t now_ms)
 {
@@ -185,12 +235,14 @@ bool Vision_GreenReleaseConfirmed(VisionGreenFilter_t *filter, uint8_t light,
     return filter->hits >= VISION_GREEN_RELEASE_FRAMES;
 }
 
+/* 5 槽数字窗清零（退出/复位时）。*/
 void DigitWindow_Reset(DigitWindow *window)
 {
     if (window == NULL) return;
     memset(window, 0, sizeof *window);
 }
 
+/* 推入一个样本（左移）：n/w/h 有效票，其它按 '0'(unknown) 占位。*/
 void DigitWindow_Push(DigitWindow *window, uint8_t sample, uint32_t now_ms)
 {
     if (window == NULL) return;
@@ -204,6 +256,7 @@ void DigitWindow_Push(DigitWindow *window, uint8_t sample, uint32_t now_ms)
     if (window->count < VISION_DIGIT_SLOTS) window->count++;
 }
 
+/* 5 槽全满、年龄≤700ms、n/w/h 任一≥3 票才返回路线；否则返回 0 并给出 reason。*/
 uint8_t DigitWindow_Select(const DigitWindow *window, uint32_t now_ms,
                            DigitSelect_t *reason)
 {
@@ -262,40 +315,7 @@ uint8_t DigitWindow_Select(const DigitWindow *window, uint32_t now_ms,
     return 0u;
 }
 
-void LightVote_Reset(LightVote *vote)
-{
-    if (vote == NULL) return;
-    memset(vote, 0, sizeof *vote);
-}
-
-uint8_t LightVote_Add(LightVote *vote, uint8_t color, uint32_t now_ms)
-{
-    if (vote == NULL || (color != 'e' && color != 'r')) return 0u;
-    for (unsigned i = 1u; i < VISION_LIGHT_SLOTS; i++) {
-        vote->color[i - 1u] = vote->color[i];
-        vote->timestamp_ms[i - 1u] = vote->timestamp_ms[i];
-    }
-    vote->color[VISION_LIGHT_SLOTS - 1u] = color;
-    vote->timestamp_ms[VISION_LIGHT_SLOTS - 1u] = now_ms;
-    if (vote->count < VISION_LIGHT_SLOTS) vote->count++;
-
-    unsigned e = 0u, r = 0u;
-    for (unsigned i = 0u; i < VISION_LIGHT_SLOTS; i++) {
-        if ((uint32_t)(now_ms - vote->timestamp_ms[i]) > VISION_LIGHT_MAX_AGE_MS) continue;
-        if (vote->color[i] == 'e') e++;
-        else if (vote->color[i] == 'r') r++;
-    }
-    if (e >= VISION_LIGHT_MIN_VOTES && r < VISION_LIGHT_MIN_VOTES) {
-        vote->confirmed = 'e';
-        return 'e';
-    }
-    if (r >= VISION_LIGHT_MIN_VOTES && e < VISION_LIGHT_MIN_VOTES) {
-        vote->confirmed = 'r';
-        return 'r';
-    }
-    return 0u;
-}
-
+/* CRC16-Modbus（反射 0xA001，初值 0xFFFF）—— 视觉命令校验用。*/
 uint16_t Vision_CRC16Modbus(const uint8_t *data, uint16_t len)
 {
     uint16_t crc = 0xFFFFu;
@@ -310,6 +330,7 @@ uint16_t Vision_CRC16Modbus(const uint8_t *data, uint16_t len)
     return crc;
 }
 
+/* 命令转义：AA→1B A1、55→1B 56、0D→1B 0E、1B→1B 1B。*/
 uint16_t Vision_EscapeData(const uint8_t *in, uint16_t len,
                            uint8_t *out, uint16_t cap)
 {
@@ -339,6 +360,7 @@ uint16_t Vision_EscapeData(const uint8_t *in, uint16_t len,
     return used;
 }
 
+/* 组电控→视觉命令：AA 55 | len=1,cmd,crc16(转义) | 0D；S/N 都是 7 字节。*/
 uint16_t Vision_PackCommand(uint8_t cmd, uint8_t *out, uint16_t cap)
 {
     if (out == NULL) return 0u;
@@ -355,6 +377,7 @@ uint16_t Vision_PackCommand(uint8_t cmd, uint8_t *out, uint16_t cap)
     out[2u + elen] = 0x0Du;
     return (uint16_t)(2u + elen + 1u);
 }
+/* 重挂 UART4 RX+DMA(IDLE)；RxState 非 READY 直接返回（Receive_data 每2ms 重试）。*/
 void USART_Vision_StartDMA(void)
 {
     uint32_t primask = __get_PRIMASK();
@@ -380,7 +403,7 @@ static void vision_discard_pending(void)
     }
 }
 
-/* 以下 _locked 辅助要求 UART4 中断不会并发访问数字环/灯票。 */
+/* 以下 _locked 辅助要求 UART4 中断不会并发访问数字窗（调用者已关中断）。 */
 static void vision_sync_live_locked(void)
 {
     const DigitWindow *window = (const DigitWindow *)&vision_digit_window;
@@ -390,6 +413,7 @@ static void vision_sync_live_locked(void)
     }
 }
 
+/* 清数字窗 + 诊断镜像（调用者已关中断）。*/
 static void vision_clear_digits_locked(void)
 {
     DigitWindow_Reset((DigitWindow *)&vision_digit_window);
@@ -399,19 +423,11 @@ static void vision_clear_digits_locked(void)
     }
 }
 
+/* 推一槽数字并同步诊断镜像（调用者已关中断）。*/
 static void vision_push_digit_locked(uint8_t sample, uint32_t now_ms)
 {
     DigitWindow_Push((DigitWindow *)&vision_digit_window, sample, now_ms);
     vision_sync_live_locked();
-}
-
-static void vision_sync_light_votes_locked(void)
-{
-    for (unsigned i = 0u; i < VISION_LIGHT_SLOTS; i++) {
-        vision_stats.light_votes[i] = vision_light_vote.color[i];
-        vision_stats.light_vote_ms[i] = vision_light_vote.timestamp_ms[i];
-    }
-    vision_stats.light_vote_count = vision_light_vote.count;
 }
 
 /* 视觉停在 LIGHT/旧 ACK：丢掉旧数字样本并要求服务层发 N，READY 也必须重新建立。 */
@@ -426,6 +442,7 @@ static void vision_begin_recovery_locked(void)
     vision_clear_digits_locked();
 }
 
+/* 清视觉运行态：route/light_enabled/light/start_light_seen，vision_stage 回 IDLE。*/
 void USART_Vision_ResetState(void)
 {
     uint32_t primask = __get_PRIMASK();
@@ -437,11 +454,10 @@ void USART_Vision_ResetState(void)
     vision_light          = 0u;
     vision_start_light_seen = false;
     vision_stats.light_confirmed = 0u;
-    LightVote_Reset(&vision_light_vote);
-    vision_sync_light_votes_locked();
     __set_PRIMASK(primask);
 }
 
+/* 上电/退出循迹/超时：ResetState + 清数字/READY 锁存 + vision_reset_needed=true（Service 会发 N）。*/
 void USART_Vision_RequestResync(void)
 {
     USART_Vision_ResetState();
@@ -459,6 +475,7 @@ void USART_Vision_RequestResync(void)
     __set_PRIMASK(primask);
 }
 
+/* 近 700ms 内收到过 READY 且已锁存 → true（按 K3/K8 前的检查，调用者传的 now 会被忽略）。*/
 bool USART_Vision_ReadyFresh(uint32_t now_ms)
 {
     (void)now_ms;  /* 调用者取的 tick 可能比随后到达的 READY 旧一毫秒；关中断后再取当前 tick。 */
@@ -469,24 +486,6 @@ bool USART_Vision_ReadyFresh(uint32_t now_ms)
                  (uint32_t)(now - vision_stats.ready_last_ms) <= VISION_READY_FRESH_MS;
     __set_PRIMASK(primask);
     return fresh;
-}
-
-void USART_Vision_NoteReadyReject(uint32_t now_ms)
-{
-    uint32_t mask = __get_PRIMASK();
-    __disable_irq();
-    vision_stats.rejected_ready++;
-    vision_start.key_ms          = now_ms;
-    vision_start.request_ms      = 0u;
-    vision_start.ack_ms          = 0u;
-    vision_start.ack_latency_ms  = 0u;
-    vision_start.locked_ms       = 0u;
-    vision_start.depart_ms       = 0u;
-    vision_start.requests        = 0u;
-    vision_start.retries         = 0u;
-    vision_start.route           = 0u;
-    vision_start.reject_reason   = VISION_REJECT_READY_STALE;
-    __set_PRIMASK(mask);
 }
 
 /* 按键瞬间冻结窗口；只有有效多数才发布 vision_route 并返回 n/w/h。 */
@@ -559,6 +558,7 @@ static bool vision_send_command(uint8_t cmd)
     return status == HAL_OK;
 }
 
+/* UART4 发送完成：清 tx_busy；若是 N，开始等 RESET_ACK 的新 epoch 计时（450ms 兜底）。*/
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart != &huart4) return;
@@ -580,6 +580,7 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
     }
 }
 
+/* freertos 出环+直角确认后置 1；改变时同时清 vision_light 等结论。*/
 void USART_Vision_SetLightEnabled(uint8_t enabled)
 {
     uint32_t primask = __get_PRIMASK();
@@ -587,8 +588,6 @@ void USART_Vision_SetLightEnabled(uint8_t enabled)
     vision_discard_pending();
     vision_light = 0u;
     vision_stats.light_confirmed = 0u;
-    LightVote_Reset(&vision_light_vote);
-    vision_sync_light_votes_locked();
     vision_light_enabled = enabled ? 1u : 0u;
     if (enabled) vision_stats.gate_ms = HAL_GetTick();
     __set_PRIMASK(primask);
@@ -632,12 +631,10 @@ void USART_Vision_Service(void)
                 if (ack) vision_stats.start_ack_confirms++;
                 else     vision_stats.start_light_confirms++;
 
-                /* 握手确认才消耗自动机会；先置忙/清请求由 Servo_Control 完成收臂。 */
+                /* 握手成功 → 交回旧自动流程：收臂 + 切 Gray_Scale。 */
                 vision_discard_pending();
                 vision_light_enabled = 0u;
                 vision_light = 0u;
-                LightVote_Reset(&vision_light_vote);
-                vision_sync_light_votes_locked();
                 arm_toggle_gantry_request = false;
                 arm_toggle_clamp_request = false;
                 arm_place_request = false;
@@ -847,6 +844,7 @@ static void vision_receive_byte(uint8_t byte)
     }
 }
 
+/* UART4 DMA IDLE/TC 回调：逐字节喂解析器 → 重挂 DMA。*/
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
     if (huart != &huart4) return;
@@ -864,6 +862,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
     USART_Vision_StartDMA();
 }
 
+/* UART5 遥控接收：直接读 SR/DR，按帧头+长度+CRC8 组整帧交 RC_Judge。*/
 void USART_RC_IRQHandler(void)
 {
     /* F1 先读 SR 再读 DR 清接收错误。UART5 始终开着接收中断，
@@ -884,6 +883,7 @@ void USART_RC_IRQHandler(void)
     rc_rx_byte_in(byte);
 }
 
+/* UART4 出错：清 ORE、丢半帧、重挂 DMA（UART5 的错误在 USART_RC_IRQHandler 里处理）。*/
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
     if (huart == &huart4) {
@@ -896,6 +896,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     }
 }
 
+/* 启动遥控接收：清 UART5 状态，打开 RXNE 中断。*/
 void USART_User_Start(void)
 {
     rc_rx_used = 0u;
