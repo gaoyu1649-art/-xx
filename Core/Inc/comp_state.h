@@ -49,7 +49,7 @@ extern volatile Motion_t motion;
 extern volatile Phase_t  phase;
 extern volatile System_t system;
 extern volatile Model_t  model;
-extern volatile TrackField_t track_field;  /* 进入循迹时选择场地，只影响首次路口 1/3 道 */
+extern volatile TrackField_t track_field;    /* 进入循迹时红蓝方，只影响路口 1/3 道 */
 extern volatile uint8_t  finish_locked;      /* 1 = 已进入终点掉头/倒车/放物块，禁止视觉与环岛打断 */
 
 #endif //CARROTCUP_COMP_STATE_H

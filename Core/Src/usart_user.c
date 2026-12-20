@@ -9,9 +9,6 @@
 #include "comp_servo.h"
 
 /* ============================================================================
- * 视觉模块（usart_user.c）—— 所有视觉相关逻辑都在本文件
- * UART4 115200 8N1：TX 发给 MaixCAM（命令），RX 收它的结果帧。
- *
  * 【函数地图】
  * 一、收帧（中断路径）
  *   USART_Vision_StartDMA()        重挂 UART4 RX+DMA(IDLE)（Receive_data 每2ms 也会重试）
@@ -29,14 +26,14 @@
  *   USART_Vision_Service()         每2ms 调度：STARTING 发 S（100ms 重发，1s 超时）
  *                                  IDLE 且 vision_reset_needed → 发 N（200ms 重发）
  *   vision_send_command()          组命令帧 IT 发送：Vision_PackCommand（CRC16 + 转义）
- *   HAL_UART_TxCpltCallback()      N 发完 → 开 epoch 计时，等 RESET_ACK（450ms 兜底）
+ *   HAL_UART_TxCpltCallback()      N 发完 → 置 vision_epoch_wait_started，开始等 RESET_ACK
  *   vision_confirm_start()/fail()  收到 ACK/灯色 → RUNNING；1s 超时 → IDLE
  *   USART_Vision_ReadyFresh()      按 K3/K8 前检查：近 700ms 内收到过 READY
  *
  * 四、复位同步（N 命令）
  *   USART_Vision_RequestResync()   上电 / 退出循迹 / START 超时 → 清状态并请求发 N
  *   vision_begin_recovery_locked() 空闲时收到旧 ACK/灯色 → 相机还在 LIGHT，请求发 N
- *   vision_epoch_open 等三个变量  N 之后的新 epoch 门：等 RESET_ACK 或 450ms 兜底，
+ *   vision_epoch_open 等状态      N 之后的新 epoch 门：等 RESET_ACK，
  *                                  之后还要先收到新的有效 digit 才接受 READY
  *
  * 五、灯色
@@ -64,12 +61,10 @@ volatile uint8_t vision_light;
 volatile VisionStartTiming vision_start;
 volatile VisionLightStats vision_stats;
 
-/* 视觉逻辑全部在本文件内（数字窗/握手/灯色）。以下状态只在 UART4 ISR 或关中断的任务路径访问。 */
 static volatile DigitWindow vision_digit_window;
 static volatile bool vision_reset_needed;
-static volatile bool vision_epoch_open;          /* 已确认/兜底进入 N 后的新 epoch，允许接收首个有效 digit */
-static volatile bool vision_epoch_wait_started;  /* 首个 N 已发完，等待 RESET_ACK 或兼容旧相机的兜底超时 */
-static volatile uint32_t vision_epoch_deadline_ms;
+static volatile bool vision_epoch_open;          /* 收到 RESET_ACK 后打开新 epoch：允许接收新的有效 digit */
+static volatile bool vision_epoch_wait_started;  /* 首个 N 已发完，开始等待 RESET_ACK */
 static volatile bool vision_start_light_seen;
 static uint8_t vision_frame[4];
 static uint8_t vision_used;
@@ -79,7 +74,6 @@ static uint16_t vision_skip;  /* 本次 DMA 中已经在切换窗口前收到的
 static uint8_t vision_tx_buf[16];
 static volatile bool vision_tx_busy;
 static volatile bool vision_tx_is_reset;
-static uint32_t vision_tx_done_ms;
 
 volatile uint8_t RC_message[RC_FRAME_MAX];
 volatile uint8_t RC_len;
@@ -134,7 +128,6 @@ static void rc_rx_byte_in(uint8_t byte)
         if (rc_rx_used < total) break;                 /* 半帧，等后续字节 */
 
         if (rc_crc8(rc_rx_frame + 2, (unsigned)len + 2u) != rc_rx_frame[total - 1u]) {
-            rc_diag.crc_errors++;
             rc_rx_discard(1);                          /* 逐字节重同步 */
             continue;
         }
@@ -144,7 +137,6 @@ static void rc_rx_byte_in(uint8_t byte)
             ((uint8_t)RC_message[2] == RC_KEY_SHORT_LEN || (uint8_t)RC_message[2] == RC_DATA_LEN);
         const bool incoming_key = rc_rx_frame[3] == RC_CMD_KEY &&
             (len == RC_KEY_SHORT_LEN || len == RC_DATA_LEN);
-        if (RC_ready) rc_diag.overwritten++;
         if (pending_key && !incoming_key &&
             (uint32_t)(HAL_GetTick() - RC_frame_ms) < RC_LINK_TIMEOUT_MS) {
             rc_rx_used = 0u;
@@ -404,30 +396,16 @@ static void vision_discard_pending(void)
 }
 
 /* 以下 _locked 辅助要求 UART4 中断不会并发访问数字窗（调用者已关中断）。 */
-static void vision_sync_live_locked(void)
-{
-    const DigitWindow *window = (const DigitWindow *)&vision_digit_window;
-    for (unsigned i = 0u; i < VISION_DIGIT_SLOTS; i++) {
-        vision_stats.live5[i] = window->value[i];
-        vision_stats.live_ms[i] = window->timestamp_ms[i];
-    }
-}
-
-/* 清数字窗 + 诊断镜像（调用者已关中断）。*/
+/* 清数字窗（调用者已关中断）。*/
 static void vision_clear_digits_locked(void)
 {
     DigitWindow_Reset((DigitWindow *)&vision_digit_window);
-    for (unsigned i = 0u; i < VISION_DIGIT_SLOTS; i++) {
-        vision_stats.live5[i] = 0u;
-        vision_stats.live_ms[i] = 0u;
-    }
 }
 
-/* 推一槽数字并同步诊断镜像（调用者已关中断）。*/
+/* 推一槽数字（调用者已关中断）。*/
 static void vision_push_digit_locked(uint8_t sample, uint32_t now_ms)
 {
     DigitWindow_Push((DigitWindow *)&vision_digit_window, sample, now_ms);
-    vision_sync_live_locked();
 }
 
 /* 视觉停在 LIGHT/旧 ACK：丢掉旧数字样本并要求服务层发 N，READY 也必须重新建立。 */
@@ -437,7 +415,6 @@ static void vision_begin_recovery_locked(void)
     vision_reset_needed = true;
     vision_epoch_open = false;
     vision_epoch_wait_started = false;
-    vision_epoch_deadline_ms = 0u;
     vision_ready_latched = 0u;
     vision_clear_digits_locked();
 }
@@ -453,7 +430,6 @@ void USART_Vision_ResetState(void)
     vision_light_enabled  = 0u;
     vision_light          = 0u;
     vision_start_light_seen = false;
-    vision_stats.light_confirmed = 0u;
     __set_PRIMASK(primask);
 }
 
@@ -469,7 +445,6 @@ void USART_Vision_RequestResync(void)
     vision_reset_needed = true;
     vision_epoch_open = false;
     vision_epoch_wait_started = false;
-    vision_epoch_deadline_ms = 0u;
     vision_valid_digit_seen = 0u;
     vision_ready_latched = 0u;
     __set_PRIMASK(primask);
@@ -493,45 +468,18 @@ uint8_t USART_Vision_TrySelectRoute(uint32_t now_ms)
 {
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
-    DigitWindow snapshot = *(const DigitWindow *)&vision_digit_window;
-    vision_start.key_ms          = now_ms;
-    vision_start.request_ms      = 0u;
-    vision_start.ack_ms          = 0u;
-    vision_start.ack_latency_ms  = 0u;
-    vision_start.locked_ms       = 0u;
-    vision_start.depart_ms       = 0u;
-    vision_start.requests        = 0u;
-    vision_start.retries         = 0u;
-    vision_start.route           = 0u;
-    vision_start.reject_reason   = 0u;
-    vision_start_light_seen      = false;
-    vision_route                 = 0u;
-    for (unsigned i = 0u; i < VISION_DIGIT_SLOTS; i++) {
-        vision_start.snapshot5[i] = snapshot.value[i];
-        vision_start.snapshot_ms[i] = snapshot.timestamp_ms[i];
-    }
-    vision_stats.digit_snapshots++;
+    DigitWindow snapshot = *(const DigitWindow *)&vision_digit_window;   /* 冻结 5 槽快照 */
+    vision_start.key_ms = now_ms;          /* Service 的 1s START 超时起点 */
+    vision_start_light_seen = false;
+    vision_route = 0u;
 
     DigitSelect_t reason = DIGIT_SELECT_OK;
     uint8_t route = DigitWindow_Select(&snapshot, now_ms, &reason);
-    if (route != 0u) {
-        vision_route = route;
-        vision_start.route = route;
-        vision_start.locked_ms = now_ms;
-    } else {
-        vision_start.reject_reason = (uint8_t)reason;
-        switch (reason) {
-            case DIGIT_SELECT_UNFILLED:   vision_stats.rejected_unfilled++; break;
-            case DIGIT_SELECT_STALE:      vision_stats.rejected_stale++; break;
-            case DIGIT_SELECT_NO_MAJORITY: vision_stats.rejected_no_majority++; break;
-            case DIGIT_SELECT_TIE:        vision_stats.rejected_tie++; break;
-            default: break;
-        }
-    }
+    (void)reason;
+    if (route != 0u) vision_route = route;
     __set_PRIMASK(mask);
     return route;
 }
-
 /* 调用方置 vision_tx_busy 后立刻发；回调只清忙标志，不在 ISR 中阻塞。 */
 static bool vision_send_command(uint8_t cmd)
 {
@@ -558,23 +506,18 @@ static bool vision_send_command(uint8_t cmd)
     return status == HAL_OK;
 }
 
-/* UART4 发送完成：清 tx_busy；若是 N，开始等 RESET_ACK 的新 epoch 计时（450ms 兜底）。*/
+/* UART4 发送完成：清 tx_busy；若是 N，置 epoch_wait_started 开始等 RESET_ACK。*/
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart != &huart4) return;
     vision_tx_busy = false;
-    vision_tx_done_ms = HAL_GetTick();
     if (vision_tx_is_reset) {
         vision_tx_is_reset = false;
         /* N 的最后一个字节已发完：此前收到的数字/READY 都属旧 epoch，全部作废。 */
         vision_discard_pending();
         vision_clear_digits_locked();
         vision_reset_needed = true;
-        if (!vision_epoch_wait_started) {
-            /* 首个 N 已完整发出：新相机应回 RESET_ACK；旧相机保持兼容，超时后兜底开门。 */
-            vision_epoch_wait_started = true;
-            vision_epoch_deadline_ms = vision_tx_done_ms + VISION_RESET_ACK_TIMEOUT_MS;
-        }
+        vision_epoch_wait_started = true;   /* 首个 N 已完整发出：开始等 RESET_ACK */
         vision_valid_digit_seen = 0u;
         vision_ready_latched = 0u;
     }
@@ -587,9 +530,7 @@ void USART_Vision_SetLightEnabled(uint8_t enabled)
     __disable_irq();
     vision_discard_pending();
     vision_light = 0u;
-    vision_stats.light_confirmed = 0u;
     vision_light_enabled = enabled ? 1u : 0u;
-    if (enabled) vision_stats.gate_ms = HAL_GetTick();
     __set_PRIMASK(primask);
 }
 
@@ -607,12 +548,6 @@ void USART_Vision_Service(void)
     uint32_t now = HAL_GetTick();
     VisionStage_t state = vision_stage;
 
-    if (vision_reset_needed && vision_epoch_wait_started && !vision_epoch_open &&
-        (int32_t)(now - vision_epoch_deadline_ms) >= 0) {
-        /* 没收到新相机的 RESET_ACK：给旧相机兼容兜底，保护窗口内已丢掉旧流。 */
-        vision_epoch_open = true;
-    }
-
     if (state == VISION_STARTING) {
         if (prev_state != VISION_STARTING) {
             ack_baseline = vision_stats.ack_count;
@@ -626,10 +561,6 @@ void USART_Vision_Service(void)
             taskENTER_CRITICAL();
             if (vision_stage == VISION_STARTING) {
                 (void)vision_confirm_start(now);
-                vision_start.ack_ms = now;
-                vision_start.ack_latency_ms = now - vision_start.key_ms;
-                if (ack) vision_stats.start_ack_confirms++;
-                else     vision_stats.start_light_confirms++;
 
                 /* 握手成功 → 交回旧自动流程：收臂 + 切 Gray_Scale。 */
                 vision_discard_pending();
@@ -651,13 +582,11 @@ void USART_Vision_Service(void)
             taskENTER_CRITICAL();
             if (vision_stage == VISION_STARTING) {
                 (void)vision_start_fail(now);
-                vision_stats.start_timeouts++;
                 vision_start_light_seen = false;
                 vision_route = 0u;
                 vision_reset_needed = true;
                 vision_epoch_open = false;
                 vision_epoch_wait_started = false;
-                vision_epoch_deadline_ms = 0u;
                 vision_ready_latched = 0u;
                 vision_clear_digits_locked();
                 model = Chassis_Control;
@@ -672,11 +601,6 @@ void USART_Vision_Service(void)
                 vision_send_command(VISION_CMD_START)) {
                 s_sent_count++;
                 s_last_tx_ms = now;
-                vision_start.requests++;
-                vision_start.retries = vision_start.requests - 1u;
-                if (vision_start.request_ms == 0u && s_sent_count == 1u) {
-                    vision_start.request_ms = now;
-                }
             }
             prev_state = VISION_STARTING;
             return;
@@ -686,7 +610,7 @@ void USART_Vision_Service(void)
     }
 
     bool need_reset = vision_reset_needed && !vision_epoch_open &&
-        (state == VISION_IDLE || state == VISION_IDLE);
+        (state == VISION_IDLE);
     if (!need_reset) {
         reset_active = false;
         return;
@@ -699,8 +623,6 @@ void USART_Vision_Service(void)
         if (vision_send_command(VISION_CMD_RESET_DIGITS)) {
             reset_sent = true;
             reset_last_ms = now;
-            vision_stats.reset_tx++;
-            vision_stats.last_reset_ms = now;
             /* N 复位同时清有效数字/READY 锁存，丢掉已进 DMA 但尚未解析的旧字节。 */
             uint32_t mask = __get_PRIMASK();
             __disable_irq();
@@ -721,44 +643,34 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
 
     if ((cat == '1' || cat == 1u) && (info == 'n' || info == 'w' || info == 'h')) {
         if (vision_reset_needed && !vision_epoch_open) {
-            /* 还没收到 RESET_ACK/兜底超时：这是复位前的在途 digit，不能重开锁存或提前采样。 */
-            vision_stats.ignored_digits++;
+            /* 还没收到 RESET_ACK：这是复位前的在途 digit，不能重开锁存或提前采样。 */
             return;
         }
         vision_valid_digit_seen = 1u;
-        if (state == VISION_IDLE || state == VISION_IDLE || state == VISION_STARTING) {
+        if (state == VISION_IDLE || state == VISION_STARTING) {
             vision_reset_needed = false;
             vision_push_digit_locked(info, now);
-            vision_stats.digits++;
-        } else {
-            vision_stats.ignored_digits++;
         }
         return;
     }
 
     if (cat == '0' || cat == 0u) {
         if (state == VISION_RUNNING) {
-            if (vision_light_enabled) vision_stats.light_unknown++;
             return;
         }
-        if (state == VISION_IDLE || state == VISION_IDLE || state == VISION_STARTING) {
+        if (state == VISION_IDLE || state == VISION_STARTING) {
             /* 恢复期间 unknown 与 LIGHT unknown 字节相同，不能当数字采样，也不能清确认。 */
             if (!vision_reset_needed && !vision_light_enabled) {
                 vision_push_digit_locked('0', now);
-                vision_stats.unknown++;
-            } else {
-                vision_stats.ignored_digits++;
             }
             return;
         }
-        vision_stats.ignored_digits++;
         return;
     }
 
     if ((cat == '3' || cat == 3u) && info == 'N') {
         if (vision_reset_needed && vision_epoch_wait_started) {
             vision_epoch_open = true;
-            vision_stats.reset_ack_count++;
         }
         return;
     }
@@ -768,7 +680,6 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
             /* 新 epoch 必须先有有效 digit；READY 不得单独清除恢复门或重开就绪锁存。 */
             return;
         }
-        vision_stats.ready_count++;
         vision_stats.ready_last_ms = now;
         vision_ready_latched = 1u;
         return;
@@ -776,8 +687,7 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
 
     if ((cat == '3' || cat == 3u) && info == 'A') {
         vision_stats.ack_count++;
-        vision_stats.last_ack_ms = now;
-        if (state == VISION_IDLE || state == VISION_IDLE) {
+        if (state == VISION_IDLE) {
             /* 自己不在 STARTING 却收到 ACK：视觉可能停在上一轮 LIGHT。 */
             vision_begin_recovery_locked();
         }
@@ -787,31 +697,21 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
     if ((cat == '2' || cat == 2u) && (info == 'e' || info == 'r')) {
         if (state == VISION_STARTING) {
             vision_start_light_seen = true;
-            vision_stats.ignored_lights++;
             return;
         }
         if (state == VISION_RUNNING) {
             if (!vision_light_enabled) {
-                vision_stats.ignored_lights++;
                 return;
             }
             /* 安全偏置：有效 'e'(红/黄)单帧立即写vision_light供底盘停车；
                有效 'r'计数供底盘做两帧确认(间隔≤1500ms)后才提前放行并清超时锁。
                unknown(AA 30 30 0D)在更上层已返回，不增加绿帧计数、不清旧结论。 */
             vision_light = info;
-            vision_stats.light_confirmed = info;
-            if (info == 'e') {
-                vision_stats.red++;
-                vision_stats.conclusions_red++;
-            } else {
-                vision_stats.green++;
-                vision_stats.conclusions_green++;
-            }
+            if (info == 'r') vision_stats.green++;   /* 绿灯计数，供底盘两帧确认 */
             return;
         }
 
-        vision_stats.ignored_lights++;
-        if (state == VISION_IDLE || state == VISION_IDLE) {
+        if (state == VISION_IDLE) {
             vision_begin_recovery_locked();
         }
     }
@@ -829,16 +729,7 @@ static void vision_receive_byte(uint8_t byte)
     if (vision_used >= sizeof vision_frame) vision_used = 0u;
     vision_frame[vision_used++] = byte;
 
-    if (vision_used == 3u && byte == 0x0Du) {
-        /* 旧三字节帧 AA 信息 0D：按信息字符合成类别。 */
-        uint8_t info = vision_frame[1];
-        uint8_t cat = 0u;
-        if (info == 'n' || info == 'w' || info == 'h') cat = '1';
-        else if (info == 'e' || info == 'r') cat = '2';
-        else if (info == 'R' || info == 'A') cat = '3';
-        if (cat != 0u) vision_accept_frame(cat, info);
-        vision_used = 0u;
-    } else if (vision_used == 4u) {
+    if (vision_used == 4u) {
         if (byte == 0x0Du) vision_accept_frame(vision_frame[1], vision_frame[2]);
         vision_used = 0u;
     }
@@ -854,7 +745,6 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 
     uint16_t count = (Size > RX_BUF_SIZE) ? RX_BUF_SIZE : Size;
     if (count > vision_skip) {
-        vision_stats.bytes += (uint32_t)(count - vision_skip);
         for (uint16_t i = vision_skip; i < count; i++) {
             vision_receive_byte((uint8_t)vision_message[i]);
         }
@@ -871,12 +761,7 @@ void USART_RC_IRQHandler(void)
     uint32_t sr = UART5->SR;
     if (!(sr & (USART_SR_RXNE | errors))) return;
     uint8_t byte = (uint8_t)UART5->DR;
-    rc_diag.last_byte_ms = HAL_GetTick();
-    if (sr & USART_SR_RXNE) rc_diag.bytes++;
     if (sr & errors) {
-        if (sr & USART_SR_ORE) rc_diag.overrun++;
-        if (sr & USART_SR_NE) rc_diag.noise++;
-        if (sr & USART_SR_FE) rc_diag.framing++;
         rc_rx_used = 0u;
         return;
     }
@@ -887,7 +772,6 @@ void USART_RC_IRQHandler(void)
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
     if (huart == &huart4) {
-        vision_stats.uart_errors++;
         /* 视觉：出错必须重挂 DMA，否则视觉永久静默 */
         __HAL_UART_CLEAR_OREFLAG(&huart4);
         vision_used = 0u;

@@ -9,7 +9,6 @@
 #define VISION_START_RETRY_MS        100u
 #define VISION_START_TIMEOUT_MS      1000u
 #define VISION_RESET_RETRY_MS        200u
-#define VISION_RESET_ACK_TIMEOUT_MS  450u
 #define VISION_GREEN_RELEASE_FRAMES  2u
 #define VISION_GREEN_RELEASE_GAP_MS  1500u
 #define VISION_RED_STOP_HOLD_MS      7000u
@@ -81,45 +80,17 @@ bool USART_Vision_BeginStart(void);
 /* LED 绿色状态指示：视觉初始化完成(数字+READY 锁存)且尚未开始过自动。 */
 bool USART_Vision_StatusGreenActive(void);
 
-/* 最近一次有效按键尝试的握手与数字快照（成功后保留到退出/下次按键）。 */
+/* 按键时刻：Service 用它算 START 的 1s 超时（USART_Vision_TrySelectRoute 写）。 */
 typedef struct {
-    uint32_t key_ms;          /* 有效快照/按键时刻 */
-    uint32_t request_ms;      /* 首次 S 实际发出时刻 */
-    uint32_t ack_ms;          /* 收到 ACK 或有效 LIGHT 并确认的时刻 */
-    uint32_t ack_latency_ms;  /* ack_ms - key_ms */
-    uint32_t locked_ms;       /* 快照选路成功时刻 */
-    uint32_t depart_ms;       /* 原自动流程首次通过起步门的时刻 */
-    uint32_t requests;        /* 本次发出的 S 帧数（含首次） */
-    uint32_t retries;         /* requests - 1 */
-    uint8_t route;            /* n/w/h，0 未选 */
-    uint8_t reject_reason;    /* DigitSelect_t；0 = 有效 */
-    uint8_t snapshot5[5];     /* 按键瞬间冻结的 5 槽，左旧右新；'0' 为 unknown */
-    uint32_t snapshot_ms[5];
+    uint32_t key_ms;
 } VisionStartTiming;
 extern volatile VisionStartTiming vision_start;
 
-/* 通信/灯色运行诊断，可从 ST-Link 直接读；计数未处理回绕。 */
+/* 控制要用的 3 个视觉计数（其余诊断字段已删）。 */
 typedef struct {
-    uint32_t bytes, uart_errors;
-    uint32_t ready_count, ready_last_ms;
-    uint32_t ack_count, last_ack_ms;
-    uint32_t reset_tx, last_reset_ms;
-    uint32_t start_timeouts, start_ack_confirms, start_light_confirms;
-    uint32_t digits, unknown, ignored_digits, ignored_lights;
-    uint32_t digit_snapshots;
-    uint32_t rejected_unfilled, rejected_stale;
-    uint32_t rejected_no_majority, rejected_tie;
-    uint8_t live5[5];          /* 当前数字环，左旧右新 */
-    uint32_t live_ms[5];
-    uint32_t red, green, light_unknown;
-    uint32_t conclusions_red, conclusions_green;
-    uint8_t light_confirmed;
-    uint8_t red_timed_out;      /* 1 = 已满 7 s 放行后的红灯超时锁；确认绿/下一轮清 */
-    uint32_t gate_ms;
-    uint32_t stops, green_resumes, timeout_resumes, max_control_gap_ms;
-    uint32_t straight_end_ms;
-    float corner_deg;   /* 强制直行结束后的相对偏航，开窗时冻结 */
-    uint32_t reset_ack_count;   /* 收到相机 RESET_ACK('3','N') 的次数，用于核对新 epoch 同步 */
+    uint32_t ready_last_ms;   /* 最近一次 READY 时刻（ReadyFresh 700ms 用） */
+    uint32_t ack_count;       /* START_ACK 累计（Service 与基线比对） */
+    uint32_t green;           /* 有效绿灯帧累计（freertos 绿灯两帧确认的序号） */
 } VisionLightStats;
 extern volatile VisionLightStats vision_stats;
 
@@ -129,12 +100,9 @@ extern volatile uint8_t RC_len;
 extern volatile uint8_t RC_ready;
 extern volatile uint32_t RC_frame_ms;
 
-/* 只记录计数和最近一次超时的现场，不在中断里打印。 */
+/* 只保留 led_show 在用的 3 个计数（其余 RC 诊断字段已删）。 */
 typedef struct {
-    uint32_t bytes, last_byte_ms, overrun, noise, framing, crc_errors;
-    uint32_t overwritten, stale, bad_axes, sticks, last_stick_ms;
-    uint32_t link_timeouts, stick_timeouts, timeout_ms, byte_age_ms, stick_age_ms;
-    uint32_t rx_max_gap_ms, led_max_gap_ms, led_dma_errors, led_skips;
+    uint32_t led_max_gap_ms, led_dma_errors, led_skips;
 } RC_Diagnostics;
 extern volatile RC_Diagnostics rc_diag;
 

@@ -388,7 +388,6 @@ void Chassis_control(void *argument)
       red_timed_out     = false;
       red_stop_consumed = false;
       Vision_GreenFilterReset(&green_filter, vision_stats.green);
-      vision_stats.red_timed_out = 0u;
       Gray_Init();
       searching = search_done
       = find_cnt = white_cnt
@@ -464,17 +463,14 @@ void Chassis_control(void *argument)
       if (light == 'e' && motion == None && !red_timed_out && !red_stop_consumed) {
         red_stop_start_ms = now;
         red_stop_consumed = true;
-        vision_stats.stops++;
         motion = Red_Stop;
         system = Inactive;
       } else if (motion == Red_Stop &&
                  (green || (uint32_t)(now - red_stop_start_ms) >= VISION_RED_STOP_HOLD_MS)) {
-        if (green) vision_stats.green_resumes++; else vision_stats.timeout_resumes++;
         red_timed_out = !green;
         motion = None;
         system = Active;
       }
-      vision_stats.red_timed_out = red_timed_out ? 1u : 0u;
       taskEXIT_CRITICAL();
     }
 
@@ -491,7 +487,6 @@ void Chassis_control(void *argument)
       continue;   /* 不消耗起步或出环直行拍数 */
     }
 
-    if (phase == phase0 && !vision_start.depart_ms) vision_start.depart_ms = HAL_GetTick();
     bool exit_near_center_follow = false;
     if (system == Active) {
 
@@ -822,7 +817,6 @@ void Chassis_control(void *argument)
       if (rb_flip == 0) {
         corner_origin = yaw_angle;
         corner_line_ticks = 0u;
-        vision_stats.straight_end_ms = HAL_GetTick();
         taskENTER_CRITICAL();
         rb_net          = 0.0f;
         rb_straight_cnt = 0u;
@@ -845,7 +839,6 @@ void Chassis_control(void *argument)
       }
     } else if (rb_done && phase == phase2 && !finish_locked && !vision_light_enabled) {
       float delta = yaw_angle - corner_origin;
-      vision_stats.corner_deg = delta;
       bool on_line = !imu_fault && system == Active && motion == None &&
                      !searching && !search_done && (gray_state == Middle || exit_near_center_follow) &&
                      Gray != 0x00u && Gray != 0x1Fu;
