@@ -104,7 +104,6 @@ volatile float    rb_yaw_delta    = 0.0f;  /* 相对路口基准的当前净航�
 volatile float    rb_net          = 0.0f;  /* 连续弯道净转角（无反向清零）*/
 static   uint16_t rb_straight_cnt = 0u;    /* 连续直行拍数（达到阈值清零 rb_net）*/
 static   float    rb_gz_lpf       = 0.0f;  /* 低通角速度（°/s），滤除直道循迹左右微摆 */
-static volatile uint8_t rb_lock   = 0u;    /* 1 = 已触发；由 Chassis_control 在强制直行结束时清零 */
 static volatile uint8_t rb_done   = 0u;    /* 1 = 全程唯一环岛已完成，锁死防二次误触发 */
 static volatile uint8_t searching   = 0u;  /* 1 = 正在丢线兜圈找线 */
 static volatile uint8_t search_done = 0u;  /* 1 = 丢线找线超时已停车 */
@@ -295,7 +294,6 @@ void Chassis_control(void *argument)
         USART_Vision_RequestResync();   /* 退出循迹：清本轮视觉并让相机回到数字识别 */
         vx = vy = omega     = 0.0f;
         taskENTER_CRITICAL();
-        rb_lock         = 0u;
         rb_done         = 0u;
         rb_yaw_delta    = 0.0f;
         rb_net          = 0.0f;
@@ -419,7 +417,6 @@ void Chassis_control(void *argument)
       rb_yaw_prev     = 0.0f;
       rb_yaw_origin   = 0.0f;
       rb_yaw_delta    = 0.0f;
-      rb_lock         = 0u;
       rb_done         = 0u;
       rb_net          = 0.0f;
       rb_straight_cnt = 0u;
@@ -452,7 +449,6 @@ void Chassis_control(void *argument)
       } else {
         USART_Vision_SetLightEnabled(0u);
         taskENTER_CRITICAL();
-        rb_lock         = 0u;
         rb_net          = 0.0f;
         rb_straight_cnt = 0u;
         taskEXIT_CRITICAL();
@@ -830,7 +826,6 @@ void Chassis_control(void *argument)
         corner_line_ticks = 0u;
         vision_stats.straight_end_ms = HAL_GetTick();
         taskENTER_CRITICAL();
-        rb_lock         = 0u;
         rb_net          = 0.0f;
         rb_straight_cnt = 0u;
         taskEXIT_CRITICAL();
@@ -934,7 +929,7 @@ void IMU_read(void *argument)
       rb_yaw_delta = yaw_angle - rb_yaw_origin;
 
       if (model == Gray_Scale && system == Active && motion == None &&
-          !finish_locked && phase == phase1 && rb_lock == 0u && rb_done == 0u) {
+          !finish_locked && phase == phase1 && rb_done == 0u) {
         if (gray_state != All_Black && !search_done &&
             (gray_state != All_White || !searching || fabsf(rb_net) >= 45.0f)) {
           rb_net += d;
@@ -953,12 +948,11 @@ void IMU_read(void *argument)
           if (fabsf(rb_net) >= RB_MIN_ARC_DEG &&
               ((rb_net < 0.0f && rb_yaw_delta <= -RB_EXIT_YAW_DEG) ||
                (rb_net > 0.0f && rb_yaw_delta >=  RB_EXIT_YAW_DEG))) {
-            /* 达标时立即收灯色。到下一次底盘调度前，UART4 可能已收到整批红灯帧。
-               复核运行状态，防止算角度途中被切回遥控，再一起发布出环事件。 */
+            /* 达标只发布出环事件（roundabout=1）；灯色要等 rb_flip 强制直行结束、
+               后续 90°±15° 直角确认（light_corner_complete）后才由底盘调度收。 */
             taskENTER_CRITICAL();
             if (model == Gray_Scale && system == Active && motion == None &&
-                !finish_locked && phase == phase1 && !rb_done && !rb_lock) {
-              rb_lock         = 1u;
+                !finish_locked && phase == phase1 && !rb_done) {
               rb_net          = 0.0f;
               rb_straight_cnt = 0u;
               roundabout      = 1u;
