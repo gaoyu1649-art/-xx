@@ -17,7 +17,7 @@ volatile uint8_t vision_light;
 volatile VisionStartTiming vision_start;
 volatile VisionLightStats vision_stats;
 
-/* 数字/灯票纯逻辑见 comp_mission.c。以下状态只在 UART4 ISR 或关中断的任务路径访问。 */
+/* 视觉逻辑全部在本文件内（数字窗/灯票/握手）。以下状态只在 UART4 ISR 或关中断的任务路径访问。 */
 static volatile DigitWindow vision_digit_window;
 static LightVote vision_light_vote;
 static volatile bool vision_reset_needed;
@@ -113,6 +113,248 @@ static void rc_rx_byte_in(uint8_t byte)
     }
 }
 
+/* ================= 视觉纯逻辑（原 comp_mission.c 搬入 usart_user 模块） ================= */
+volatile VisionStage_t vision_stage = VISION_IDLE;
+static volatile uint8_t vision_valid_digit_seen = 0u;
+static volatile uint8_t vision_ready_latched = 0u;
+static uint8_t vision_ever_started = 0u;
+
+/* LED 绿色状态灯：视觉初始化完成（数字+READY 锁存）且尚未开始过自动。 */
+bool USART_Vision_StatusGreenActive(void)
+{
+    return vision_valid_digit_seen && vision_ready_latched && !vision_ever_started;
+}
+
+static bool vision_confirm_start(uint32_t now_ms)
+{
+    (void)now_ms;
+    if (vision_stage != VISION_STARTING) return false;
+    vision_stage = VISION_RUNNING;
+    vision_ever_started = 1u;
+    return true;
+}
+
+static bool vision_start_fail(uint32_t now_ms)
+{
+    (void)now_ms;
+    if (vision_stage != VISION_STARTING) return false;
+    vision_stage = VISION_IDLE;
+    return true;
+}
+
+/* TrySelectRoute 返回非 0 后调用：进入 STARTING，由 USART_Vision_Service 发 S 握手。 */
+bool USART_Vision_BeginStart(void)
+{
+    if (vision_route != (uint8_t)'n' && vision_route != (uint8_t)'w' && vision_route != (uint8_t)'h')
+        return false;
+    vision_stage = VISION_STARTING;
+    return true;
+}
+
+void Vision_GreenFilterReset(VisionGreenFilter_t *filter, uint32_t green_seq)
+{
+    if (filter == NULL) return;
+    filter->seq_seen = green_seq;
+    filter->last_ms = 0u;
+    filter->hits = 0u;
+}
+
+bool Vision_GreenReleaseConfirmed(VisionGreenFilter_t *filter, uint8_t light,
+                                  uint32_t green_seq, uint32_t now_ms)
+{
+    if (filter == NULL) return false;
+    if (light == (uint8_t)'r') {
+        if (green_seq != filter->seq_seen) {
+            const uint32_t added = green_seq - filter->seq_seen;
+            if (filter->hits != 0u &&
+                (uint32_t)(now_ms - filter->last_ms) <= VISION_GREEN_RELEASE_GAP_MS) {
+                const uint32_t total = (uint32_t)filter->hits + added;
+                filter->hits = (uint8_t)(total >= VISION_GREEN_RELEASE_FRAMES
+                                         ? VISION_GREEN_RELEASE_FRAMES : total);
+            } else {
+                filter->hits = (added >= VISION_GREEN_RELEASE_FRAMES
+                                ? VISION_GREEN_RELEASE_FRAMES : 1u);
+            }
+            filter->seq_seen = green_seq;
+            filter->last_ms = now_ms;
+        }
+    } else {
+        filter->hits = 0u;
+        filter->seq_seen = green_seq;
+    }
+    return filter->hits >= VISION_GREEN_RELEASE_FRAMES;
+}
+
+void DigitWindow_Reset(DigitWindow *window)
+{
+    if (window == NULL) return;
+    memset(window, 0, sizeof *window);
+}
+
+void DigitWindow_Push(DigitWindow *window, uint8_t sample, uint32_t now_ms)
+{
+    if (window == NULL) return;
+    if (sample != 'n' && sample != 'w' && sample != 'h') sample = '0';
+    for (unsigned i = 1u; i < VISION_DIGIT_SLOTS; i++) {
+        window->value[i - 1u] = window->value[i];
+        window->timestamp_ms[i - 1u] = window->timestamp_ms[i];
+    }
+    window->value[VISION_DIGIT_SLOTS - 1u] = sample;
+    window->timestamp_ms[VISION_DIGIT_SLOTS - 1u] = now_ms;
+    if (window->count < VISION_DIGIT_SLOTS) window->count++;
+}
+
+uint8_t DigitWindow_Select(const DigitWindow *window, uint32_t now_ms,
+                           DigitSelect_t *reason)
+{
+    if (reason != NULL) *reason = DIGIT_SELECT_OK;
+    if (window == NULL || window->count < VISION_DIGIT_SLOTS) {
+        if (reason != NULL) *reason = DIGIT_SELECT_UNFILLED;
+        return 0u;
+    }
+
+    unsigned votes[3] = {0u, 0u, 0u};
+    bool stale = false;
+    for (unsigned i = 0u; i < VISION_DIGIT_SLOTS; i++) {
+        if ((uint32_t)(now_ms - window->timestamp_ms[i]) > VISION_DIGIT_MAX_AGE_MS) {
+            stale = true;
+        }
+        switch (window->value[i]) {
+            case 'n': votes[0]++; break;
+            case 'w': votes[1]++; break;
+            case 'h': votes[2]++; break;
+            default: break;
+        }
+    }
+    if (stale) {
+        if (reason != NULL) *reason = DIGIT_SELECT_STALE;
+        return 0u;
+    }
+
+    unsigned winners = 0u;
+    unsigned winner = 0u;
+    for (unsigned i = 0u; i < 3u; i++) {
+        if (votes[i] >= VISION_DIGIT_MIN_VOTES) {
+            winners++;
+            winner = i;
+        }
+    }
+    if (winners == 1u) {
+        static const uint8_t routes[3] = {'n', 'w', 'h'};
+        return routes[winner];
+    }
+    if (winners > 1u) {
+        if (reason != NULL) *reason = DIGIT_SELECT_TIE;
+        return 0u;
+    }
+
+    if (reason != NULL) {
+        unsigned top = votes[0];
+        unsigned tied = 0u;
+        for (unsigned i = 0u; i < 3u; i++) {
+            if (votes[i] > top) top = votes[i];
+        }
+        for (unsigned i = 0u; i < 3u; i++) {
+            if (votes[i] == top && top > 0u) tied++;
+        }
+        *reason = (tied > 1u) ? DIGIT_SELECT_TIE : DIGIT_SELECT_NO_MAJORITY;
+    }
+    return 0u;
+}
+
+void LightVote_Reset(LightVote *vote)
+{
+    if (vote == NULL) return;
+    memset(vote, 0, sizeof *vote);
+}
+
+uint8_t LightVote_Add(LightVote *vote, uint8_t color, uint32_t now_ms)
+{
+    if (vote == NULL || (color != 'e' && color != 'r')) return 0u;
+    for (unsigned i = 1u; i < VISION_LIGHT_SLOTS; i++) {
+        vote->color[i - 1u] = vote->color[i];
+        vote->timestamp_ms[i - 1u] = vote->timestamp_ms[i];
+    }
+    vote->color[VISION_LIGHT_SLOTS - 1u] = color;
+    vote->timestamp_ms[VISION_LIGHT_SLOTS - 1u] = now_ms;
+    if (vote->count < VISION_LIGHT_SLOTS) vote->count++;
+
+    unsigned e = 0u, r = 0u;
+    for (unsigned i = 0u; i < VISION_LIGHT_SLOTS; i++) {
+        if ((uint32_t)(now_ms - vote->timestamp_ms[i]) > VISION_LIGHT_MAX_AGE_MS) continue;
+        if (vote->color[i] == 'e') e++;
+        else if (vote->color[i] == 'r') r++;
+    }
+    if (e >= VISION_LIGHT_MIN_VOTES && r < VISION_LIGHT_MIN_VOTES) {
+        vote->confirmed = 'e';
+        return 'e';
+    }
+    if (r >= VISION_LIGHT_MIN_VOTES && e < VISION_LIGHT_MIN_VOTES) {
+        vote->confirmed = 'r';
+        return 'r';
+    }
+    return 0u;
+}
+
+uint16_t Vision_CRC16Modbus(const uint8_t *data, uint16_t len)
+{
+    uint16_t crc = 0xFFFFu;
+    if (data == NULL) return crc;
+    for (uint16_t i = 0u; i < len; i++) {
+        crc ^= data[i];
+        for (uint8_t bit = 0u; bit < 8u; bit++) {
+            if (crc & 0x0001u) crc = (uint16_t)((crc >> 1) ^ 0xA001u);
+            else crc = (uint16_t)(crc >> 1);
+        }
+    }
+    return crc;
+}
+
+uint16_t Vision_EscapeData(const uint8_t *in, uint16_t len,
+                           uint8_t *out, uint16_t cap)
+{
+    if ((in == NULL && len != 0u) || out == NULL) return 0u;
+    uint16_t used = 0u;
+    for (uint16_t i = 0u; i < len; i++) {
+        uint8_t byte = in[i];
+        uint16_t need = 1u;
+        uint8_t second = 0u;
+        bool escape = false;
+        switch (byte) {
+            case 0xAAu: escape = true; second = 0xA1u; break;
+            case 0x55u: escape = true; second = 0x56u; break;
+            case 0x0Du: escape = true; second = 0x0Eu; break;
+            case 0x1Bu: escape = true; second = 0x1Bu; break;
+            default: break;
+        }
+        if (escape) need = 2u;
+        if ((uint32_t)used + need > (uint32_t)cap) return 0u;
+        if (escape) {
+            out[used++] = 0x1Bu;
+            out[used++] = second;
+        } else {
+            out[used++] = byte;
+        }
+    }
+    return used;
+}
+
+uint16_t Vision_PackCommand(uint8_t cmd, uint8_t *out, uint16_t cap)
+{
+    if (out == NULL) return 0u;
+    uint8_t raw[4] = {1u, cmd, 0u, 0u};
+    uint16_t crc = Vision_CRC16Modbus(raw, 2u);
+    raw[2] = (uint8_t)(crc & 0xFFu);
+    raw[3] = (uint8_t)((crc >> 8) & 0xFFu);
+    uint8_t escaped[8];
+    uint16_t elen = Vision_EscapeData(raw, sizeof raw, escaped, sizeof escaped);
+    if (elen == 0u || cap < (uint16_t)(2u + elen + 1u)) return 0u;
+    out[0] = 0xAAu;
+    out[1] = 0x55u;
+    memcpy(&out[2], escaped, elen);
+    out[2u + elen] = 0x0Du;
+    return (uint16_t)(2u + elen + 1u);
+}
 void USART_Vision_StartDMA(void)
 {
     uint32_t primask = __get_PRIMASK();
@@ -180,7 +422,7 @@ static void vision_begin_recovery_locked(void)
     vision_epoch_open = false;
     vision_epoch_wait_started = false;
     vision_epoch_deadline_ms = 0u;
-    Mission_ClearReadyLatch();
+    vision_ready_latched = 0u;
     vision_clear_digits_locked();
 }
 
@@ -190,6 +432,7 @@ void USART_Vision_ResetState(void)
     __disable_irq();
     vision_discard_pending();
     vision_route          = 0u;
+    vision_stage          = VISION_IDLE;   /* 退出/复位后回到待机 */
     vision_light_enabled  = 0u;
     vision_light          = 0u;
     vision_start_light_seen = false;
@@ -211,8 +454,8 @@ void USART_Vision_RequestResync(void)
     vision_epoch_open = false;
     vision_epoch_wait_started = false;
     vision_epoch_deadline_ms = 0u;
-    Mission_ClearValidDigitLatch();
-    Mission_ClearReadyLatch();
+    vision_valid_digit_seen = 0u;
+    vision_ready_latched = 0u;
     __set_PRIMASK(primask);
 }
 
@@ -223,7 +466,7 @@ bool USART_Vision_ReadyFresh(uint32_t now_ms)
     __disable_irq();
     const uint32_t now = HAL_GetTick();
     bool fresh = vision_ready_latched &&
-                 (uint32_t)(now - vision_stats.ready_last_ms) <= MISSION_READY_FRESH_MS;
+                 (uint32_t)(now - vision_stats.ready_last_ms) <= VISION_READY_FRESH_MS;
     __set_PRIMASK(primask);
     return fresh;
 }
@@ -330,10 +573,10 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
         if (!vision_epoch_wait_started) {
             /* 首个 N 已完整发出：新相机应回 RESET_ACK；旧相机保持兼容，超时后兜底开门。 */
             vision_epoch_wait_started = true;
-            vision_epoch_deadline_ms = vision_tx_done_ms + MISSION_RESET_ACK_TIMEOUT_MS;
+            vision_epoch_deadline_ms = vision_tx_done_ms + VISION_RESET_ACK_TIMEOUT_MS;
         }
-        Mission_ClearValidDigitLatch();
-        Mission_ClearReadyLatch();
+        vision_valid_digit_seen = 0u;
+        vision_ready_latched = 0u;
     }
 }
 
@@ -354,7 +597,7 @@ void USART_Vision_SetLightEnabled(uint8_t enabled)
 /* 非阻塞发送调度 + START 握手状态机；每 2 ms 由 Receive_data 调用。 */
 void USART_Vision_Service(void)
 {
-    static MissionState_t prev_state = MISSION_INIT;
+    static VisionStage_t prev_state = VISION_IDLE;
     static uint32_t ack_baseline;
     static uint32_t s_last_tx_ms;
     static uint32_t s_sent_count;
@@ -363,7 +606,7 @@ void USART_Vision_Service(void)
     static bool reset_sent;
 
     uint32_t now = HAL_GetTick();
-    MissionState_t state = mission_state;
+    VisionStage_t state = vision_stage;
 
     if (vision_reset_needed && vision_epoch_wait_started && !vision_epoch_open &&
         (int32_t)(now - vision_epoch_deadline_ms) >= 0) {
@@ -371,8 +614,8 @@ void USART_Vision_Service(void)
         vision_epoch_open = true;
     }
 
-    if (state == MISSION_STARTING) {
-        if (prev_state != MISSION_STARTING) {
+    if (state == VISION_STARTING) {
+        if (prev_state != VISION_STARTING) {
             ack_baseline = vision_stats.ack_count;
             s_last_tx_ms = 0u;
             s_sent_count = 0u;
@@ -382,8 +625,8 @@ void USART_Vision_Service(void)
         bool light = vision_start_light_seen;
         if (ack || light) {
             taskENTER_CRITICAL();
-            if (mission_state == MISSION_STARTING) {
-                (void)Mission_ConfirmStart(now);
+            if (vision_stage == VISION_STARTING) {
+                (void)vision_confirm_start(now);
                 vision_start.ack_ms = now;
                 vision_start.ack_latency_ms = now - vision_start.key_ms;
                 if (ack) vision_stats.start_ack_confirms++;
@@ -403,14 +646,14 @@ void USART_Vision_Service(void)
                 system = Active;
             }
             taskEXIT_CRITICAL();
-            prev_state = mission_state;
+            prev_state = vision_stage;
             return;
         }
 
-        if ((uint32_t)(now - vision_start.key_ms) >= MISSION_START_TIMEOUT_MS) {
+        if ((uint32_t)(now - vision_start.key_ms) >= VISION_START_TIMEOUT_MS) {
             taskENTER_CRITICAL();
-            if (mission_state == MISSION_STARTING) {
-                (void)Mission_StartFail(now);
+            if (vision_stage == VISION_STARTING) {
+                (void)vision_start_fail(now);
                 vision_stats.start_timeouts++;
                 vision_start_light_seen = false;
                 vision_route = 0u;
@@ -418,17 +661,17 @@ void USART_Vision_Service(void)
                 vision_epoch_open = false;
                 vision_epoch_wait_started = false;
                 vision_epoch_deadline_ms = 0u;
-                Mission_ClearReadyLatch();
+                vision_ready_latched = 0u;
                 vision_clear_digits_locked();
                 model = Chassis_Control;
             }
             taskEXIT_CRITICAL();
-            state = mission_state;
+            state = vision_stage;
             prev_state = state;
             /* 失败后落入下方 N 恢复调度，把可能已切 LIGHT 的视觉拉回 DIGIT。 */
         } else {
             if ((s_sent_count == 0u ||
-                 (uint32_t)(now - s_last_tx_ms) >= MISSION_START_RETRY_MS) &&
+                 (uint32_t)(now - s_last_tx_ms) >= VISION_START_RETRY_MS) &&
                 vision_send_command(VISION_CMD_START)) {
                 s_sent_count++;
                 s_last_tx_ms = now;
@@ -438,7 +681,7 @@ void USART_Vision_Service(void)
                     vision_start.request_ms = now;
                 }
             }
-            prev_state = MISSION_STARTING;
+            prev_state = VISION_STARTING;
             return;
         }
     } else {
@@ -446,7 +689,7 @@ void USART_Vision_Service(void)
     }
 
     bool need_reset = vision_reset_needed && !vision_epoch_open &&
-        (state == MISSION_INIT || state == MISSION_STANDBY);
+        (state == VISION_IDLE || state == VISION_IDLE);
     if (!need_reset) {
         reset_active = false;
         return;
@@ -455,7 +698,7 @@ void USART_Vision_Service(void)
         reset_active = true;
         reset_sent = false;
     }
-    if (!reset_sent || (uint32_t)(now - reset_last_ms) >= MISSION_RESET_RETRY_MS) {
+    if (!reset_sent || (uint32_t)(now - reset_last_ms) >= VISION_RESET_RETRY_MS) {
         if (vision_send_command(VISION_CMD_RESET_DIGITS)) {
             reset_sent = true;
             reset_last_ms = now;
@@ -466,8 +709,8 @@ void USART_Vision_Service(void)
             __disable_irq();
             vision_discard_pending();
             vision_clear_digits_locked();
-            Mission_ClearValidDigitLatch();
-            Mission_ClearReadyLatch();
+            vision_valid_digit_seen = 0u;
+            vision_ready_latched = 0u;
             __set_PRIMASK(mask);
         }
     }
@@ -477,7 +720,7 @@ void USART_Vision_Service(void)
 static void vision_accept_frame(uint8_t cat, uint8_t info)
 {
     uint32_t now = HAL_GetTick();
-    MissionState_t state = mission_state;
+    VisionStage_t state = vision_stage;
 
     if ((cat == '1' || cat == 1u) && (info == 'n' || info == 'w' || info == 'h')) {
         if (vision_reset_needed && !vision_epoch_open) {
@@ -485,8 +728,8 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
             vision_stats.ignored_digits++;
             return;
         }
-        Mission_NoteValidDigit();
-        if (state == MISSION_INIT || state == MISSION_STANDBY || state == MISSION_STARTING) {
+        vision_valid_digit_seen = 1u;
+        if (state == VISION_IDLE || state == VISION_IDLE || state == VISION_STARTING) {
             vision_reset_needed = false;
             vision_push_digit_locked(info, now);
             vision_stats.digits++;
@@ -497,11 +740,11 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
     }
 
     if (cat == '0' || cat == 0u) {
-        if (state == MISSION_AUTO_RUN) {
+        if (state == VISION_RUNNING) {
             if (vision_light_enabled) vision_stats.light_unknown++;
             return;
         }
-        if (state == MISSION_INIT || state == MISSION_STANDBY || state == MISSION_STARTING) {
+        if (state == VISION_IDLE || state == VISION_IDLE || state == VISION_STARTING) {
             /* 恢复期间 unknown 与 LIGHT unknown 字节相同，不能当数字采样，也不能清确认。 */
             if (!vision_reset_needed && !vision_light_enabled) {
                 vision_push_digit_locked('0', now);
@@ -530,14 +773,14 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
         }
         vision_stats.ready_count++;
         vision_stats.ready_last_ms = now;
-        Mission_NoteReadyLatch();
+        vision_ready_latched = 1u;
         return;
     }
 
     if ((cat == '3' || cat == 3u) && info == 'A') {
         vision_stats.ack_count++;
         vision_stats.last_ack_ms = now;
-        if (state == MISSION_INIT || state == MISSION_STANDBY) {
+        if (state == VISION_IDLE || state == VISION_IDLE) {
             /* 自己不在 STARTING 却收到 ACK：视觉可能停在上一轮 LIGHT。 */
             vision_begin_recovery_locked();
         }
@@ -545,12 +788,12 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
     }
 
     if ((cat == '2' || cat == 2u) && (info == 'e' || info == 'r')) {
-        if (state == MISSION_STARTING) {
+        if (state == VISION_STARTING) {
             vision_start_light_seen = true;
             vision_stats.ignored_lights++;
             return;
         }
-        if (state == MISSION_AUTO_RUN) {
+        if (state == VISION_RUNNING) {
             if (!vision_light_enabled) {
                 vision_stats.ignored_lights++;
                 return;
@@ -571,7 +814,7 @@ static void vision_accept_frame(uint8_t cat, uint8_t info)
         }
 
         vision_stats.ignored_lights++;
-        if (state == MISSION_INIT || state == MISSION_STANDBY) {
+        if (state == VISION_IDLE || state == VISION_IDLE) {
             vision_begin_recovery_locked();
         }
     }

@@ -3,7 +3,74 @@
 
 #include "main.h"
 #include "Remote_Control.h"
-#include "comp_mission.h"
+
+/* ===== 视觉相关常量与纯逻辑类型（原来放在 comp_mission.h，现在并进本模块） ===== */
+#define VISION_READY_FRESH_MS        700u
+#define VISION_START_RETRY_MS        100u
+#define VISION_START_TIMEOUT_MS      1000u
+#define VISION_RESET_RETRY_MS        200u
+#define VISION_RESET_ACK_TIMEOUT_MS  450u
+#define VISION_GREEN_RELEASE_FRAMES  2u
+#define VISION_GREEN_RELEASE_GAP_MS  1500u
+#define VISION_RED_STOP_HOLD_MS      7000u
+
+#define VISION_DIGIT_SLOTS            5u
+#define VISION_DIGIT_MIN_VOTES        3u
+#define VISION_DIGIT_MAX_AGE_MS       700u
+#define VISION_LIGHT_SLOTS            3u
+#define VISION_LIGHT_MIN_VOTES        2u
+#define VISION_LIGHT_MAX_AGE_MS       500u
+
+#define VISION_CMD_START          0x53u   /* 'S' */
+#define VISION_CMD_RESET_DIGITS   0x4Eu   /* 'N' */
+
+/* 视觉会话阶段：IDLE 待机采样数字 -> STARTING 发 S 等握手 -> RUNNING 自动运行 */
+typedef enum {
+    VISION_IDLE = 0,
+    VISION_STARTING,
+    VISION_RUNNING
+} VisionStage_t;
+extern volatile VisionStage_t vision_stage;
+
+typedef struct {
+    uint8_t value[VISION_DIGIT_SLOTS];
+    uint32_t timestamp_ms[VISION_DIGIT_SLOTS];
+    uint8_t count;
+} DigitWindow;
+
+typedef enum {
+    DIGIT_SELECT_OK = 0,
+    DIGIT_SELECT_UNFILLED,
+    DIGIT_SELECT_STALE,
+    DIGIT_SELECT_NO_MAJORITY,
+    DIGIT_SELECT_TIE
+} DigitSelect_t;
+
+typedef struct {
+    uint8_t color[VISION_LIGHT_SLOTS];
+    uint32_t timestamp_ms[VISION_LIGHT_SLOTS];
+    uint8_t count;
+    uint8_t confirmed;
+} LightVote;
+
+typedef struct {
+    uint32_t seq_seen;
+    uint32_t last_ms;
+    uint8_t  hits;
+} VisionGreenFilter_t;
+
+void DigitWindow_Reset(DigitWindow *window);
+void DigitWindow_Push(DigitWindow *window, uint8_t sample, uint32_t now_ms);
+uint8_t DigitWindow_Select(const DigitWindow *window, uint32_t now_ms, DigitSelect_t *reason);
+void LightVote_Reset(LightVote *vote);
+uint8_t LightVote_Add(LightVote *vote, uint8_t color, uint32_t now_ms);
+uint16_t Vision_CRC16Modbus(const uint8_t *data, uint16_t len);
+uint16_t Vision_EscapeData(const uint8_t *in, uint16_t len, uint8_t *out, uint16_t cap);
+uint16_t Vision_PackCommand(uint8_t cmd, uint8_t *out, uint16_t cap);
+void Vision_GreenFilterReset(VisionGreenFilter_t *filter, uint32_t green_seq);
+bool Vision_GreenReleaseConfirmed(VisionGreenFilter_t *filter, uint8_t light,
+                                 uint32_t green_seq, uint32_t now_ms);
+
 
 /* UART4：AA 类别 信息 0D，兼容旧版 AA 信息 0D / 二进制类别。 */
 extern volatile uint8_t vision_route;         /* 本次 START 已选路线 n/w/h，0 未选 */
@@ -20,6 +87,10 @@ void USART_Vision_SetLightEnabled(uint8_t enabled);
 bool USART_Vision_ReadyFresh(uint32_t now_ms);
 uint8_t USART_Vision_TrySelectRoute(uint32_t now_ms);
 void USART_Vision_NoteReadyReject(uint32_t now_ms);
+/* 选路成功(USART_Vision_TrySelectRoute 返回非 0)后调用：进入 STARTING。 */
+bool USART_Vision_BeginStart(void);
+/* LED 绿色状态指示：视觉初始化完成(数字+READY 锁存)且尚未开始过自动。 */
+bool USART_Vision_StatusGreenActive(void);
 
 #define VISION_REJECT_READY_STALE 0xF0u
 

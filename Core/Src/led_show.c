@@ -4,7 +4,6 @@
 #include "FreeRTOS.h"
 #include "cmsis_os.h"
 #include "usart_user.h"
-#include "comp_mission.h"
 
 /* ---- 灯带/分区基础参数 ---- */
 #define LED_NUM        200u      /* 整帧发送颗数，覆盖名义到 200 的四分区 */
@@ -395,7 +394,7 @@ static void send_frame(uint32_t elapsed_ms)
   DMA1_Channel5->CCR &= ~DMA_CCR_EN;
   DMA1->IFCR = DMA_IFCR_CGIF5;
 
-  if (Mission_StatusGreenActive()) {
+  if (USART_Vision_StatusGreenActive()) {
     /* 覆盖原警灯节目：G 通道整带 200 ms 亮 / 200 ms 灭，HAL_GetTick 相位非阻塞。 */
     if ((HAL_GetTick() % STATUS_BLINK_PERIOD_MS) < STATUS_BLINK_ON_MS) {
       fill_status_green();

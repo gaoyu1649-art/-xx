@@ -39,8 +39,6 @@ add_executable(${CMAKE_PROJECT_NAME}
         Core/Inc/comp_imu.h
         Core/Src/comp_state.c
         Core/Inc/comp_state.h
-        Core/Src/comp_mission.c
-        Core/Inc/comp_mission.h
         Core/Src/usart_user.c
         Core/Src/led_show.c
         Core/Inc/led_show.h
