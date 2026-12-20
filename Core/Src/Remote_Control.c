@@ -18,9 +18,9 @@ static uint32_t rc_zuihou_zhen_ms;
 static void RC_Key(uint8_t anjian);
 static void RC_chassis(const RC_Stick *yaogan);
 
-volatile float rc_mingling_vx    = 0.0f;
-volatile float rc_mingling_vy    = 0.0f;
-volatile float rc_mingling_omega = 0.0f;
+volatile float rc_cmd_vx    = 0.0f;
+volatile float rc_cmd_vy    = 0.0f;
+volatile float rc_cmd_omega = 0.0f;
 
 /* 上一帧按键（边沿检测：只有"新按下"才触发动作）*/
 static uint8_t rc_shangci_anjian;
@@ -49,9 +49,9 @@ static void rc_clear_chassis_cmd(void)
 {
     taskENTER_CRITICAL();
     for (unsigned i = 0; i < 4u; i++) target_rpm[i] = 0.0f;
-    rc_mingling_vx    = 0.0f;
-    rc_mingling_vy    = 0.0f;
-    rc_mingling_omega = 0.0f;
+    rc_cmd_vx    = 0.0f;
+    rc_cmd_vy    = 0.0f;
+    rc_cmd_omega = 0.0f;
     vx    = 0.0f;
     vy    = 0.0f;
     omega = 0.0f;
@@ -259,9 +259,9 @@ static void RC_chassis(const RC_Stick *yaogan)
     float mingling_w = -fw * RC_W_MAX;
 
     taskENTER_CRITICAL();
-    rc_mingling_vx    = mingling_x;
-    rc_mingling_vy    = mingling_y;
-    rc_mingling_omega = mingling_w;
+    rc_cmd_vx    = mingling_x;
+    rc_cmd_vy    = mingling_y;
+    rc_cmd_omega = mingling_w;
     taskEXIT_CRITICAL();
 }
 

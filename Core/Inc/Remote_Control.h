@@ -67,9 +67,9 @@ typedef struct {
     int16_t x, y, w, s;
 } RC_Stick;
 
-extern volatile float rc_mingling_vx;
-extern volatile float rc_mingling_vy;
-extern volatile float rc_mingling_omega;
+extern volatile float rc_cmd_vx;
+extern volatile float rc_cmd_vy;
+extern volatile float rc_cmd_omega;
 
 /* 初始化（清状态 + 启动 UART5 接收）。必须在调度器起来之后调。 */
 void  Remote_Control_Start(void);
