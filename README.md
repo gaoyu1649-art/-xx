@@ -1,3 +1,5 @@
+> 遥控部分（Remote_Control.c/h、UART5 收帧、rc_diag）的变量名已改成拼音；对照表见 [docs/分工说明.md](docs/分工说明.md)。
+
 # 萝卜杯电控（CarrotCup）
 
 > 分支：`q1hang-vision-simple`（2026-12-21）· 主控 STM32F103RCT6 · FreeRTOS(CMSIS-RTOS2) · HAL · CMake+Ninja · arm-none-eabi-gcc

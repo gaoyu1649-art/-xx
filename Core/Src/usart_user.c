@@ -75,13 +75,13 @@ static uint8_t vision_tx_buf[16];
 static volatile bool vision_tx_busy;
 static volatile bool vision_tx_is_reset;
 
-volatile uint8_t RC_message[RC_FRAME_MAX];
-volatile uint8_t RC_len;
-volatile uint8_t RC_ready;
-volatile uint32_t RC_frame_ms;
-volatile RC_Diagnostics rc_diag;
-static uint8_t rc_rx_frame[RC_FRAME_MAX];   /* 组帧缓冲 */
-static uint8_t rc_rx_used;                  /* 已缓存字节数 */
+volatile uint8_t RC_zhen[RC_FRAME_MAX];
+volatile uint8_t RC_zhen_changdu;
+volatile uint8_t RC_zhen_jiuxu;
+volatile uint32_t RC_zhen_shijian_ms;
+volatile RC_Diagnostics rc_zhenduan;
+static uint8_t rc_zhen_huancun[RC_FRAME_MAX];   /* 组帧缓冲 */
+static uint8_t rc_huancun_yiyong;                  /* 已缓存字节数 */
 
 /* CRC8：poly 0x07，覆盖 LEN + CMD + DATA */
 static uint8_t rc_crc8(const uint8_t *bytes, unsigned length)
@@ -100,53 +100,53 @@ static uint8_t rc_crc8(const uint8_t *bytes, unsigned length)
 /* 丢掉最前面 n 个字节，剩下的往前挪（逐字节重新找帧头）*/
 static void rc_rx_discard(uint8_t n)
 {
-    if (n >= rc_rx_used) { rc_rx_used = 0; return; }
-    rc_rx_used = (uint8_t)(rc_rx_used - n);
-    memmove(rc_rx_frame, rc_rx_frame + n, rc_rx_used);
+    if (n >= rc_huancun_yiyong) { rc_huancun_yiyong = 0; return; }
+    rc_huancun_yiyong = (uint8_t)(rc_huancun_yiyong - n);
+    memmove(rc_zhen_huancun, rc_zhen_huancun + n, rc_huancun_yiyong);
 }
 
 /* 校验失败时逐字节重新寻找帧头。 */
 static void rc_rx_byte_in(uint8_t byte)
 {
-    if (rc_rx_used >= RC_FRAME_MAX) rc_rx_used = 0;
-    rc_rx_frame[rc_rx_used++] = byte;
+    if (rc_huancun_yiyong >= RC_FRAME_MAX) rc_huancun_yiyong = 0;
+    rc_zhen_huancun[rc_huancun_yiyong++] = byte;
 
     for (;;) {
-        if (rc_rx_used == 0u) break;
+        if (rc_huancun_yiyong == 0u) break;
 
-        if (rc_rx_frame[0] != (uint8_t)RC_HDR0 ||
-            (rc_rx_used >= 2u && rc_rx_frame[1] != (uint8_t)RC_HDR1)) {
+        if (rc_zhen_huancun[0] != (uint8_t)RC_HDR0 ||
+            (rc_huancun_yiyong >= 2u && rc_zhen_huancun[1] != (uint8_t)RC_HDR1)) {
             rc_rx_discard(1);
             continue;
         }
-        if (rc_rx_used < 3u) break;                    /* 长度字节还没收到 */
+        if (rc_huancun_yiyong < 3u) break;                    /* 长度字节还没收到 */
 
-        uint8_t len = rc_rx_frame[2];
+        uint8_t len = rc_zhen_huancun[2];
         if (len > RC_MAX_DATA) { rc_rx_discard(1); continue; }
 
         uint8_t total = (uint8_t)(5u + len);
-        if (rc_rx_used < total) break;                 /* 半帧，等后续字节 */
+        if (rc_huancun_yiyong < total) break;                 /* 半帧，等后续字节 */
 
-        if (rc_crc8(rc_rx_frame + 2, (unsigned)len + 2u) != rc_rx_frame[total - 1u]) {
+        if (rc_crc8(rc_zhen_huancun + 2, (unsigned)len + 2u) != rc_zhen_huancun[total - 1u]) {
             rc_rx_discard(1);                          /* 逐字节重同步 */
             continue;
         }
 
         /* 防止心跳或摇杆帧覆盖尚未处理的按键。 */
-        const bool pending_key = RC_ready && (uint8_t)RC_message[3] == RC_CMD_KEY &&
-            ((uint8_t)RC_message[2] == RC_KEY_SHORT_LEN || (uint8_t)RC_message[2] == RC_DATA_LEN);
-        const bool incoming_key = rc_rx_frame[3] == RC_CMD_KEY &&
+        const bool pending_key = RC_zhen_jiuxu && (uint8_t)RC_zhen[3] == RC_CMD_KEY &&
+            ((uint8_t)RC_zhen[2] == RC_KEY_SHORT_LEN || (uint8_t)RC_zhen[2] == RC_DATA_LEN);
+        const bool incoming_key = rc_zhen_huancun[3] == RC_CMD_KEY &&
             (len == RC_KEY_SHORT_LEN || len == RC_DATA_LEN);
         if (pending_key && !incoming_key &&
-            (uint32_t)(HAL_GetTick() - RC_frame_ms) < RC_LINK_TIMEOUT_MS) {
-            rc_rx_used = 0u;
+            (uint32_t)(HAL_GetTick() - RC_zhen_shijian_ms) < RC_LINK_TIMEOUT_MS) {
+            rc_huancun_yiyong = 0u;
             break;
         }
-        memcpy((void *)RC_message, rc_rx_frame, total);
-        RC_frame_ms = HAL_GetTick();
-        RC_len   = total;
-        RC_ready = 1u;
-        rc_rx_used = 0u;
+        memcpy((void *)RC_zhen, rc_zhen_huancun, total);
+        RC_zhen_shijian_ms = HAL_GetTick();
+        RC_zhen_changdu   = total;
+        RC_zhen_jiuxu = 1u;
+        rc_huancun_yiyong = 0u;
         break;
     }
 }
@@ -763,7 +763,7 @@ void USART_RC_IRQHandler(void)
     if (!(sr & (USART_SR_RXNE | errors))) return;
     uint8_t byte = (uint8_t)UART5->DR;
     if (sr & errors) {
-        rc_rx_used = 0u;
+        rc_huancun_yiyong = 0u;
         return;
     }
     rc_rx_byte_in(byte);
@@ -784,9 +784,9 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 /* 启动遥控接收：清 UART5 状态，打开 RXNE 中断。*/
 void USART_User_Start(void)
 {
-    rc_rx_used = 0u;
-    RC_len   = 0u;
-    RC_ready = 0u;
+    rc_huancun_yiyong = 0u;
+    RC_zhen_changdu   = 0u;
+    RC_zhen_jiuxu = 0u;
 
     __HAL_UART_CLEAR_OREFLAG(&huart5);
     SET_BIT(UART5->CR1, USART_CR1_RXNEIE);

@@ -387,10 +387,10 @@ static void send_frame(uint32_t elapsed_ms)
 {
   /* 不抢写 DMA 缓冲。传输错误时从下一整帧重新同步。 */
   if (led_tx_busy()) {
-    rc_diag.led_skips++;
+    rc_zhenduan.led_tiaoguo++;
     return;
   }
-  if (DMA1->ISR & DMA_ISR_TEIF5) rc_diag.led_dma_errors++;
+  if (DMA1->ISR & DMA_ISR_TEIF5) rc_zhenduan.led_dma_cuowu++;
   DMA1_Channel5->CCR &= ~DMA_CCR_EN;
   DMA1->IFCR = DMA_IFCR_CGIF5;
 
@@ -419,7 +419,7 @@ void LedShow_Task(void *argument)
   bool was_enabled = true;
   for (;;) {
     uint32_t now = HAL_GetTick();
-    if (now - last > rc_diag.led_max_gap_ms) rc_diag.led_max_gap_ms = now - last;
+    if (now - last > rc_zhenduan.led_zuida_jiange_ms) rc_zhenduan.led_zuida_jiange_ms = now - last;
     last = now;
     if (!s_output_enabled) {
       if (was_enabled) {
@@ -428,7 +428,7 @@ void LedShow_Task(void *argument)
           osDelay(1);
           continue;
         }
-        if (DMA1->ISR & DMA_ISR_TEIF5) rc_diag.led_dma_errors++;
+        if (DMA1->ISR & DMA_ISR_TEIF5) rc_zhenduan.led_dma_cuowu++;
         DMA1_Channel5->CCR &= ~DMA_CCR_EN;
         DMA1->IFCR = DMA_IFCR_CGIF5;
         clear_buf();

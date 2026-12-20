@@ -95,16 +95,16 @@ typedef struct {
 extern volatile VisionLightStats vision_stats;
 
 /* UART5 中断只交付通过 CRC 的完整帧及收帧时刻。 */
-extern volatile uint8_t RC_message[RC_FRAME_MAX];
-extern volatile uint8_t RC_len;
-extern volatile uint8_t RC_ready;
-extern volatile uint32_t RC_frame_ms;
+extern volatile uint8_t RC_zhen[RC_FRAME_MAX];
+extern volatile uint8_t RC_zhen_changdu;
+extern volatile uint8_t RC_zhen_jiuxu;
+extern volatile uint32_t RC_zhen_shijian_ms;
 
 /* 只保留 led_show 在用的 3 个计数（其余 RC 诊断字段已删）。 */
 typedef struct {
-    uint32_t led_max_gap_ms, led_dma_errors, led_skips;
+    uint32_t led_zuida_jiange_ms, led_dma_cuowu, led_tiaoguo;
 } RC_Diagnostics;
-extern volatile RC_Diagnostics rc_diag;
+extern volatile RC_Diagnostics rc_zhenduan;
 
 void USART_RC_IRQHandler(void);
 void USART_User_Start(void);

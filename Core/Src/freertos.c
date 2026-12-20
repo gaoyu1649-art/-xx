@@ -107,7 +107,7 @@ static volatile uint8_t searching   = 0u;  /* 1 = 正在丢线兜圈找线 */
 static volatile uint8_t search_done = 0u;  /* 1 = 丢线找线超时已停车 */
 volatile int Arm_ready = 0;                /* 上电初始化只跑一次 */
 volatile int final_check = 0;
-volatile float rc_target_yaw = 0.0f;       /* 遥控航向保持的目标角（度）*/
+volatile float rc_mubiao_pianhang = 0.0f;       /* 遥控航向保持的目标角（度）*/
 
 /* USER CODE END Variables */
 osThreadId_t Chassis_controlHandle;
@@ -261,8 +261,8 @@ void Chassis_control(void *argument)
   static int8_t  corner_dir    = 0;        /* 直角方向：+1=右 -1=左 */
   static uint8_t hold_cnt      = 100;
   static uint8_t hold_check    = 0;
-  static uint8_t rc_yaw_locked = 0;        /* 1 = 遥控平移/直行期间已锁定目标航向 */
-  static uint8_t rc_yaw_settle = 0;        /* 松开转向杆后的惯性稳定倒计时（5ms/拍）*/
+  static uint8_t rc_pianhang_suoding = 0;        /* 1 = 遥控平移/直行期间已锁定目标航向 */
+  static uint8_t rc_pianhang_wending = 0;        /* 松开转向杆后的惯性稳定倒计时（5ms/拍）*/
   uint8_t  start_pad_clear_cnt = 0u;       /* 起步离开蓝/红启动垫压上正常单线的确认计数 */
   uint16_t turn_fwd_cnt        = 0u;       /* 路口左/右转前的直行倒计时（5ms/拍）*/
   float    turn_start_yaw      = 0.0f;     /* 路口开始左/右转时的起始偏航角 */
@@ -304,17 +304,17 @@ void Chassis_control(void *argument)
       if (model == Chassis_Control && vision_stage != VISION_STARTING) {
         /* ---- 遥控底盘 200Hz 航向保持角度环（解决麦轮左右平移偏航）---- */
         if (prev_model != Chassis_Control) {
-          rc_yaw_locked    = 0u;
-          rc_yaw_settle    = 0u;
-          rc_target_yaw    = yaw_angle;
+          rc_pianhang_suoding    = 0u;
+          rc_pianhang_wending    = 0u;
+          rc_mubiao_pianhang    = yaw_angle;
           PID_reset(&pid_yaw);
         }
 
         float cmd_vx, cmd_vy, cmd_w;
         taskENTER_CRITICAL();
-        cmd_vx = rc_cmd_vx;
-        cmd_vy = rc_cmd_vy;
-        cmd_w  = rc_cmd_omega;
+        cmd_vx = rc_mingling_vx;
+        cmd_vy = rc_mingling_vy;
+        cmd_w  = rc_mingling_omega;
         taskEXIT_CRITICAL();
 
         float out_omega = 0.0f;
@@ -322,36 +322,36 @@ void Chassis_control(void *argument)
         if (fabsf(cmd_w) > 1e-4f) {
           /* ① 正在主动打转向：完全让位给遥控器，刷新惯性稳定计时 */
           out_omega        = cmd_w;
-          rc_yaw_locked    = 0u;
-          rc_yaw_settle    = RC_YAW_SETTLE_TICKS;
-          rc_target_yaw    = yaw_angle;
+          rc_pianhang_suoding    = 0u;
+          rc_pianhang_wending    = RC_YAW_SETTLE_TICKS;
+          rc_mubiao_pianhang    = yaw_angle;
           PID_reset(&pid_yaw);
         } else if (fabsf(cmd_vx) > 1e-4f || fabsf(cmd_vy) > 1e-4f) {
           /* ② 前后/左右平移且未打转向：启用角度环锁航向纠偏 */
           if (imu_ready && !imu_fault) {
-            if (rc_yaw_settle > 0u) {
-              rc_yaw_settle--;
-              rc_target_yaw    = yaw_angle;
+            if (rc_pianhang_wending > 0u) {
+              rc_pianhang_wending--;
+              rc_mubiao_pianhang    = yaw_angle;
               PID_reset(&pid_yaw);
             } else {
-              if (!rc_yaw_locked) {
-                rc_target_yaw = yaw_angle;
-                rc_yaw_locked = 1u;
+              if (!rc_pianhang_suoding) {
+                rc_mubiao_pianhang = yaw_angle;
+                rc_pianhang_suoding = 1u;
                 PID_reset(&pid_yaw);
               }
-              out_omega        = PID_CalcYaw(&pid_yaw, rc_target_yaw, yaw_angle,
+              out_omega        = PID_CalcYaw(&pid_yaw, rc_mubiao_pianhang, yaw_angle,
                                              imu_gz_real, RC_YAW_DEADBAND, false);
             }
           } else {
             /* IMU 未就绪或故障时退化为纯手动，保证遥控不断控 */
-            rc_yaw_locked    = 0u;
+            rc_pianhang_suoding    = 0u;
             out_omega        = 0.0f;
           }
         } else {
           /* ③ 所有摇杆回中：停稳不微调防抖，解除锁定 */
-          rc_yaw_locked    = 0u;
-          if (rc_yaw_settle > 0u) rc_yaw_settle--;
-          rc_target_yaw    = yaw_angle;
+          rc_pianhang_suoding    = 0u;
+          if (rc_pianhang_wending > 0u) rc_pianhang_wending--;
+          rc_mubiao_pianhang    = yaw_angle;
           PID_reset(&pid_yaw);
         }
 
@@ -362,8 +362,8 @@ void Chassis_control(void *argument)
         taskEXIT_CRITICAL();
       } else {
         /* Arm_Control 或视觉握手 STARTING：复位角度环，底盘目标清零（PID 任务会刹车） */
-        rc_yaw_locked    = 0u;
-        rc_yaw_settle    = 0u;
+        rc_pianhang_suoding    = 0u;
+        rc_pianhang_wending    = 0u;
         PID_reset(&pid_yaw);
         taskENTER_CRITICAL();
         for (unsigned i = 0; i < 4; i++) target_rpm[i] = 0.0f;
@@ -377,8 +377,8 @@ void Chassis_control(void *argument)
 
     /* 进入循迹前确保遥控角度环已复位 */
     if (prev_model != Gray_Scale) {
-      rc_yaw_locked    = 0u;
-      rc_yaw_settle    = 0u;
+      rc_pianhang_suoding    = 0u;
+      rc_pianhang_wending    = 0u;
       PID_reset(&pid_yaw);
     }
 
