@@ -1,26 +1,12 @@
-/* ==========================================================================
- * rgb_police_show.c —— 警灯连播秀（WS2812 / PB15 / SPI2+DMA 发送）
- *
- * 灯效算法来自 robocup-police-show handoff 包（main_ws2812_police_show.c），
- * 这里只保留纯灯效部分；发送改为 SPI2＋DMA，不关中断、不阻塞任务。
- *
- * 硬件：
- *   PB15 = SPI2_MOSI → WS2812 DIN（物理接线不变，只把 PB15 切成复用推挽）
- *   PB13(SPI2_SCK) 不动：SPI 内部位时钟照常产生、MOSI 时序不变，
- *     WS2812 不需要时钟线，所以不占用/不翻动 PB13
- *   SPI2 在 APB1=36MHz，pre /16 → 2.25MHz；一个 WS2812 bit 用 3 个 SPI bit：
- *     0 -> 100   1 -> 110
- *   → 0.444us 高 + 0.889us 低 / 0.889us 高 + 0.444us 低（W2812 容差内）
- *   DMA1_Channel5 (SPI2_TX) 后台搬 1800 字节/帧，CPU 不参与。
- *
- * 时序：整场 SHOW_TOTAL_MS = 10344ms 一轮，循环播放；用 HAL_GetTick() 计时。
- * ========================================================================== */
-#include "cmsis_os.h"
+/* 1219 警灯连播：保留交接版的六段节目、分区和限亮。 */
+#include "led_show.h"
 #include "main.h"
-#include "spi.h"
-#include "rgb_police_show.h"
+#include "FreeRTOS.h"
+#include "cmsis_os.h"
+#include "usart_user.h"
+#include "comp_mission.h"
 
-/* ---- 灯带/分区基础参数（同 handoff 包）---- */
+/* ---- 灯带/分区基础参数 ---- */
 #define LED_NUM        200u      /* 整帧发送颗数，覆盖名义到 200 的四分区 */
 #define EFFECT_N       140u      /* 实际灯带估算颗数：扫场彗星只在 1..EFFECT_N 内跑 */
 
@@ -37,6 +23,10 @@
 #define BRIGHT_LEVEL        255u   /* 单侧 / 小负载：满亮 */
 #define BRIGHT_OUTER_PAIR   220u   /* 两侧外段同时亮：略降峰值 */
 #define BRIGHT_ALL_BANKS    160u   /* 四区同时齐爆：压低总电流，实测这项很关键 */
+#define STATUS_GREEN_LEVEL  160u   /* 初始化成功整带绿；之后仍统一走 LED_OUTPUT_PERCENT=25% */
+#define STATUS_BLINK_ON_MS  200u
+#define STATUS_BLINK_PERIOD_MS 400u
+_Static_assert(STATUS_GREEN_LEVEL <= BRIGHT_ALL_BANKS, "status green stays within current budget");
 
 /* ---- 整组亮灭节目用的节奏表：每行 { 持续毫秒, 这一拍亮哪些分区 } ---- */
 typedef struct {
@@ -138,8 +128,13 @@ static const PoliceStep k_allquad[] = {
 #define CONV_LEFT_SPAN     (LEFT_LAST_INDEX)                     /* 70，0→70 */
 #define CONV_RIGHT_SPAN    ((EFFECT_N - 1u) - RIGHT_FIRST_INDEX) /* 68，139→71 */
 
-/* 发送缓冲：200 x 3 = 600 字节（RGB），放 .bss，不占栈 */
 static uint8_t s_buf[LED_NUM * 3u];
+static volatile uint8_t s_output_enabled = 1u;   /* 上电默认开；右摇杆按压边沿取反 */
+
+void LedShow_Toggle(void)
+{
+  s_output_enabled = (uint8_t)(s_output_enabled ? 0u : 1u);
+}
 
 /* 人眼序号 ordinal（1..200）→ 分区掩码 Z1..Z4 中的一位。
    50 随区域1（Z1，左）；51~71 为区域2 小数半边（Z2，左）；
@@ -152,9 +147,7 @@ static uint8_t zone_mask_of(uint32_t ordinal)
   return Z4_MASK;
 }
 
-/* 整组块亮灭：选中的分区亮（左边红、右边蓝），没选中的全灭。
-   亮度按同时亮的范围选：单侧满亮；两侧外段一起亮用220；四区全上齐爆用160。
-   这样既保留视觉冲击，又把两侧高峰值压到约1.4A级别，避免拉塌供电导致 HardFault。 */
+/* 保留交接版限亮，避免外侧或全带同亮时的电流峰值过高。 */
 static void fill_mask(uint8_t active_mask)
 {
   uint8_t level = (uint8_t)BRIGHT_LEVEL;
@@ -183,6 +176,16 @@ static void fill_mask(uint8_t active_mask)
 static void clear_buf(void)
 {
   for (uint32_t i = 0; i < (uint32_t)sizeof(s_buf); i++) s_buf[i] = 0U;
+}
+
+/* 初始化成功指示：仅写 G 通道，源值 160，编码时继续统一乘 25% 限亮。 */
+static void fill_status_green(void)
+{
+  for (uint32_t i = 0; i < LED_NUM; i++) {
+    s_buf[i * 3u + 0u] = 0U;
+    s_buf[i * 3u + 1u] = (uint8_t)STATUS_GREEN_LEVEL;
+    s_buf[i * 3u + 2u] = 0U;
+  }
 }
 
 /* 彗星尾巴亮度：dist_q8 是这颗灯落后亮头多少个 Q8 灯位（0 = 亮头正中）。
@@ -311,132 +314,147 @@ static void render_show(uint32_t t_ms)
   }
 }
 
-/* ==========================================================================
- * WS2812 发送 —— SPI2 + DMA1_Channel5
- * ========================================================================== */
+/* SPI2 取 PCLK1 / 4 = 9 MHz。每个灯带数据位占 11 个时钟，
+   0 和 1 分别高 3 和 8 个时钟。每个颜色字节正好编码为 11 字节。 */
+#define SYMBOL_BITS     11u
+#define SYMBOL_ZERO     0x700u
+#define SYMBOL_ONE      0x7F8u
+#define RESET_BYTES     360u  /* 320 us 低电平 */
+#define FRAME_MS        20u
+#define LED_OUTPUT_PERCENT 25u  /* 整车联调时保留各段亮度比例，降低同时点亮的负载 */
+_Static_assert(LED_OUTPUT_PERCENT <= 100u, "LED output limit");
 
-#define WS_SPI_BUF_LEN  (LED_NUM * 9u)     /* 200 颗 × 24bit × 3bit = 1800 B */
+_Static_assert(EFFECT_N <= LED_NUM && EFFECT_N > RIGHT_FIRST_INDEX, "LED range");
+static uint8_t tx[RESET_BYTES + sizeof s_buf * SYMBOL_BITS + RESET_BYTES];
+_Static_assert(sizeof tx <= UINT16_MAX, "DMA transfer length");
 
-static uint8_t  ws_spi_buf[WS_SPI_BUF_LEN];
-static uint8_t  ws_lut[256][3];            /* 1 个 WS2812 字节 → 3 个 SPI 字节 */
-static volatile uint8_t ws_tx_done = 1u;
-
-SPI_HandleTypeDef hspi2;
-DMA_HandleTypeDef hdma_spi2_tx;
-
-static void ws_lut_init(void)
+static uint8_t *encode_channel(uint8_t *out, uint8_t value)
 {
-    for (uint32_t v = 0; v < 256u; v++) {
-        uint32_t acc = 0u;
-        for (int bit = 7; bit >= 0; bit--) {
-            acc = (acc << 3) | (((v >> bit) & 1u) ? 0b110u : 0b100u);
+  value = (uint8_t)((value * LED_OUTPUT_PERCENT + 50u) / 100u);
+  uint32_t bits = 0u;
+  unsigned pending = 0u;
+  for (unsigned mask = 0x80u; mask; mask >>= 1) {
+    bits = (bits << SYMBOL_BITS) | ((value & mask) ? SYMBOL_ONE : SYMBOL_ZERO);
+    pending += SYMBOL_BITS;
+    while (pending >= 8u) {
+      pending -= 8u;
+      *out++ = (uint8_t)(bits >> pending);
+    }
+  }
+  return out;
+}
+
+static void encode_frame(void)
+{
+  /* tx 的首尾一直保持为零。RGB 缓冲按灯带 GRB 顺序发送。 */
+  uint8_t *p = tx + RESET_BYTES;
+  for (unsigned i = 0; i < sizeof s_buf; i += 3u) {
+    p = encode_channel(p, s_buf[i + 1u]);
+    p = encode_channel(p, s_buf[i]);
+    p = encode_channel(p, s_buf[i + 2u]);
+  }
+}
+
+static void led_bus_init(void)
+{
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_DMA1_CLK_ENABLE();
+  __HAL_RCC_SPI2_CLK_ENABLE();
+
+  /* 单线主机只输出 MOSI，不复用 PB12~PB14。 */
+  SPI2->CR1 = SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI | SPI_CR1_BR_0 |
+               SPI_CR1_BIDIMODE | SPI_CR1_BIDIOE;
+  SPI2->CR2 = SPI_CR2_TXDMAEN;
+  SPI2->CR1 |= SPI_CR1_SPE;
+  GPIO_InitTypeDef pin = {
+    .Pin = GPIO_PIN_15,
+    .Mode = GPIO_MODE_AF_PP,
+    .Speed = GPIO_SPEED_FREQ_HIGH
+  };
+  HAL_GPIO_Init(GPIOB, &pin);
+
+  DMA1_Channel5->CCR = DMA_CCR_DIR | DMA_CCR_MINC | DMA_CCR_PL_0;
+  DMA1_Channel5->CPAR = (uint32_t)&SPI2->DR;
+  DMA1_Channel5->CMAR = (uint32_t)tx;
+}
+
+static bool led_tx_busy(void)
+{
+  return (SPI2->SR & SPI_SR_BSY) ||
+         (DMA1_Channel5->CNDTR && !(DMA1->ISR & DMA_ISR_TEIF5));
+}
+
+static void send_frame(uint32_t elapsed_ms)
+{
+  /* 不抢写 DMA 缓冲。传输错误时从下一整帧重新同步。 */
+  if (led_tx_busy()) {
+    rc_diag.led_skips++;
+    return;
+  }
+  if (DMA1->ISR & DMA_ISR_TEIF5) rc_diag.led_dma_errors++;
+  DMA1_Channel5->CCR &= ~DMA_CCR_EN;
+  DMA1->IFCR = DMA_IFCR_CGIF5;
+
+  if (Mission_StatusGreenActive()) {
+    /* 覆盖原警灯节目：G 通道整带 200 ms 亮 / 200 ms 灭，HAL_GetTick 相位非阻塞。 */
+    if ((HAL_GetTick() % STATUS_BLINK_PERIOD_MS) < STATUS_BLINK_ON_MS) {
+      fill_status_green();
+    } else {
+      clear_buf();
+    }
+  } else {
+    render_show(elapsed_ms);
+  }
+  encode_frame();
+  DMA1_Channel5->CNDTR = sizeof tx;
+  __DMB();
+  DMA1_Channel5->CCR |= DMA_CCR_EN;
+}
+
+void LedShow_Task(void *argument)
+{
+  (void)argument;
+  led_bus_init();
+  uint32_t start = HAL_GetTick();
+  uint32_t last = start;
+  bool was_enabled = true;
+  for (;;) {
+    uint32_t now = HAL_GetTick();
+    if (now - last > rc_diag.led_max_gap_ms) rc_diag.led_max_gap_ms = now - last;
+    last = now;
+    if (!s_output_enabled) {
+      if (was_enabled) {
+        /* 先等上一帧 DMA/SPI 发完再改 tx；全黑也必须走正常 WS2812 编码后才能锁存熄灭。 */
+        if (led_tx_busy()) {
+          osDelay(1);
+          continue;
         }
-        ws_lut[v][0] = (uint8_t)(acc >> 16);
-        ws_lut[v][1] = (uint8_t)(acc >> 8);
-        ws_lut[v][2] = (uint8_t)(acc);
+        if (DMA1->ISR & DMA_ISR_TEIF5) rc_diag.led_dma_errors++;
+        DMA1_Channel5->CCR &= ~DMA_CCR_EN;
+        DMA1->IFCR = DMA_IFCR_CGIF5;
+        clear_buf();
+        encode_frame();
+        DMA1_Channel5->CNDTR = sizeof tx;
+        __DMB();
+        DMA1_Channel5->CCR |= DMA_CCR_EN;
+        was_enabled = false;
+      }
+      osDelay(10);   /* 关灯期间不刷新；若初始化绿灯处于激活态也一并熄灭 */
+      continue;
     }
-}
-
-/* s_buf(RGB) → ws_spi_buf(GRB + 3bit 编码) */
-static void ws_encode(const uint8_t *rgb, uint32_t n)
-{
-    uint32_t o = 0u;
-    for (uint32_t i = 0; i < n; i++) {
-        const uint8_t g = rgb[i * 3u + 1u];
-        const uint8_t r = rgb[i * 3u + 0u];
-        const uint8_t b = rgb[i * 3u + 2u];
-
-        ws_spi_buf[o++] = ws_lut[g][0]; ws_spi_buf[o++] = ws_lut[g][1]; ws_spi_buf[o++] = ws_lut[g][2];
-        ws_spi_buf[o++] = ws_lut[r][0]; ws_spi_buf[o++] = ws_lut[r][1]; ws_spi_buf[o++] = ws_lut[r][2];
-        ws_spi_buf[o++] = ws_lut[b][0]; ws_spi_buf[o++] = ws_lut[b][1]; ws_spi_buf[o++] = ws_lut[b][2];
+    if (!was_enabled) {
+      /* 重新打开：正常警灯从第一段重新播；若当前是初始化成功态，仍由绿灯分支优先。 */
+      was_enabled = true;
+      start = HAL_GetTick();
+      last = start;
+      now = start;
     }
-}
-
-void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
-{
-    if (hspi->Instance == SPI2) {
-        ws_tx_done = 1u;
+    uint32_t elapsed = now - start;
+    if (elapsed >= SHOW_TOTAL_MS) {
+      start += (elapsed / SHOW_TOTAL_MS) * SHOW_TOTAL_MS;
+      elapsed %= SHOW_TOTAL_MS;
     }
-}
-
-/* 初始化 SPI2 + DMA + PB13/PB15（物理接线不变，只是把 PB13/PB15 切到复用功能） */
-void RgbPoliceShow_Init(void)
-{
-    ws_lut_init();
-
-    __HAL_RCC_GPIOB_CLK_ENABLE();
-    __HAL_RCC_SPI2_CLK_ENABLE();
-    __HAL_RCC_DMA1_CLK_ENABLE();
-
-    /* 只把 PB15 切成 SPI2_MOSI 复用推挽。
-       PB13(SPI2_SCK) 保持 GPIO 不动：SPI 主机内部的位时钟照常产生、
-       MOSI 照样按时序输出，只是 SCK 脚不翻——WS2812 本来就不需要时钟线，
-       这样也不会动到别的引脚。 */
-    GPIO_InitTypeDef gpio = {0};
-    gpio.Pin   = GPIO_PIN_15;
-    gpio.Mode  = GPIO_MODE_AF_PP;
-    gpio.Speed = GPIO_SPEED_FREQ_HIGH;
-    HAL_GPIO_Init(GPIOB, &gpio);
-
-    hspi2.Instance               = SPI2;
-    hspi2.Init.Mode              = SPI_MODE_MASTER;
-    hspi2.Init.Direction         = SPI_DIRECTION_2LINES;
-    hspi2.Init.DataSize          = SPI_DATASIZE_8BIT;
-    hspi2.Init.CLKPolarity       = SPI_POLARITY_LOW;
-    hspi2.Init.CLKPhase          = SPI_PHASE_1EDGE;
-    hspi2.Init.NSS               = SPI_NSS_SOFT;
-    hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;   /* 36MHz/16 = 2.25MHz */
-    hspi2.Init.FirstBit          = SPI_FIRSTBIT_MSB;
-    hspi2.Init.TIMode            = SPI_TIMODE_DISABLE;
-    hspi2.Init.CRCCalculation    = SPI_CRCCALCULATION_DISABLE;
-    hspi2.Init.CRCPolynomial     = 10;
-    (void)HAL_SPI_Init(&hspi2);
-
-    hdma_spi2_tx.Instance                 = DMA1_Channel5;      /* SPI2_TX */
-    hdma_spi2_tx.Init.Direction           = DMA_MEMORY_TO_PERIPH;
-    hdma_spi2_tx.Init.PeriphInc           = DMA_PINC_DISABLE;
-    hdma_spi2_tx.Init.MemInc              = DMA_MINC_ENABLE;
-    hdma_spi2_tx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
-    hdma_spi2_tx.Init.MemDataAlignment    = DMA_MDATAALIGN_BYTE;
-    hdma_spi2_tx.Init.Mode                = DMA_NORMAL;
-    hdma_spi2_tx.Init.Priority            = DMA_PRIORITY_MEDIUM;
-    (void)HAL_DMA_Init(&hdma_spi2_tx);
-    __HAL_LINKDMA(&hspi2, hdmatx, hdma_spi2_tx);
-
-    HAL_NVIC_SetPriority(DMA1_Channel5_IRQn, 6, 0);
-    HAL_NVIC_EnableIRQ(DMA1_Channel5_IRQn);
-
-    /* 先发一帧全黑，把灯带清掉 */
-    for (uint32_t i = 0; i < WS_SPI_BUF_LEN; i++) ws_spi_buf[i] = 0u;
-    ws_tx_done = 0u;
-    (void)HAL_SPI_Transmit_DMA(&hspi2, ws_spi_buf, WS_SPI_BUF_LEN);
-}
-
-/* 任务：一直循环播放整场节目 */
-void RgbPoliceShow_Task(void *argument)
-{
-    (void)argument;
-    uint32_t show_start = HAL_GetTick();
-
-    for (;;) {
-        uint32_t now     = HAL_GetTick();
-        uint32_t elapsed = now - show_start;
-        while (elapsed >= SHOW_TOTAL_MS) {
-            show_start += SHOW_TOTAL_MS;
-            elapsed    -= SHOW_TOTAL_MS;
-        }
-
-        /* 渲染只在 CPU 上算 600 字节，几十微秒 */
-        render_show(elapsed);
-
-        /* 等上一帧 DMA 发完再改缓冲 */
-        while (!ws_tx_done) {
-            osDelay(1);
-        }
-        ws_encode(s_buf, LED_NUM);
-        ws_tx_done = 0u;
-        (void)HAL_SPI_Transmit_DMA(&hspi2, ws_spi_buf, WS_SPI_BUF_LEN);
-
-        osDelay(1);
-    }
+    send_frame(elapsed);
+    osDelay(pdMS_TO_TICKS(FRAME_MS));
+  }
 }

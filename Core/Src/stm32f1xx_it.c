@@ -25,6 +25,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "bsp_motor.h"
+#include "usart_user.h"
 
 /* FreeRTOS 端口的 tick 处理（port.c 里定义，没有公开头文件）*/
 extern void xPortSysTickHandler(void);
@@ -64,8 +65,6 @@ extern void xPortSysTickHandler(void);
 extern UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart4;
 extern DMA_HandleTypeDef hdma_uart4_rx;
-extern DMA_HandleTypeDef hdma_spi2_tx;      /* 警灯 WS2812：SPI2_TX = DMA1_Channel5 */
-extern UART_HandleTypeDef huart5;
 extern void Servo_USART2_IRQHandler(void);   /* zx.c：舵机总线接收 */
 extern DMA_HandleTypeDef hdma_adc1;
 extern TIM_HandleTypeDef htim4;
@@ -208,7 +207,7 @@ void USART2_IRQHandler(void)
 /* 遥控接收：UART5（U10 LoRa 座，PC12/PD2）*/
 void UART5_IRQHandler(void)
 {
-  HAL_UART_IRQHandler(&huart5);
+  USART_RC_IRQHandler();
 }
 
 /* 视觉接收：UART4（PC10/PC11，DMA2_Channel3）*/
@@ -220,12 +219,6 @@ void UART4_IRQHandler(void)
 void DMA2_Channel3_IRQHandler(void)
 {
   HAL_DMA_IRQHandler(&hdma_uart4_rx);
-}
-
-/* 警灯 WS2812：SPI2_TX 的 DMA（DMA1_Channel5）*/
-void DMA1_Channel5_IRQHandler(void)
-{
-  HAL_DMA_IRQHandler(&hdma_spi2_tx);
 }
 
 /* USER CODE BEGIN 1 */

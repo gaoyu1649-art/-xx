@@ -22,10 +22,10 @@ enum {
 
 extern const int clamp_home_position;       /* 夹爪回位兜底 1500 */
 extern const int gantry_up_position;        /* 龙门 放开 1500 */
-extern const int gantry_down_position;      /* 龙门 收起 2450 */
+extern const int gantry_down_position;      /* 龙门 收起 2500 */
 extern const int clamp_open_position;       /* 夹爪 放松 1000 */
 extern const int clamp_close_position;      /* 夹爪 加紧 2200 */
-extern const int clamp_reset_position;      /* 夹爪 上电复位 800 */
+extern const int clamp_reset_position;      /* 夹爪 上电复位 1000 */
 
 extern const unsigned arm_step_ms;          /* 龙门/夹爪 摇杆增量：每帧 T=100ms */
 extern const unsigned arm_switch_ms;          /* 龙门/夹爪 按键整段：T=1000ms */
@@ -40,10 +40,11 @@ extern volatile bool arm_toggle_gantry_request;   /* K5 / bit2：龙门 收起 �
 extern volatile bool arm_toggle_clamp_request;    /* K4 / bit1：夹爪 加紧 ⇄ 放松 */
 extern volatile bool arm_force_fold_request;      /* 切到循迹：强制收起龙门 */
 extern volatile bool servo_busy;
+extern volatile uint32_t arm_place_complete_count; /* “抬起+松开”读回均在目标±80P内才 +1 */
 
 void Arm_Init(void);                 /* 设模式 + 下发初始位置 + 读回 */
-void Arm_Gantry_Switch(int target);     // 按键龙门移动
-void Arm_Clamp_Switch(int target);      // 按键夹爪移动
+bool Arm_Gantry_Switch(int target);     /* true=动作完成且读回在目标±80P内；失败/偏差过大 false */
+bool Arm_Clamp_Switch(int target);      /* 同上，供按键/自动放物检查回执 */
 void Arm_RefreshPosition(void);         /* 读回真实位置 + 把 P 夹进机械极限（空闲时调）*/
 void Arm_Gantry(int16_t raw);        /* 左摇杆 前后 → 000 龙门 */
 void Arm_Clamp (int16_t raw);        /* 左摇杆 左右 → 002 夹爪 */

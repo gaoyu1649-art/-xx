@@ -4,11 +4,13 @@
 #include "Remote_Control.h"
 #include "usart_user.h"
 #include "comp_state.h"
+#include "comp_mission.h"
 #include "comp_servo.h"
 #include "comp_chassis.h"
 #include "comp_PID.h"
 #include "bsp_motor.h"
 #include "bsp_servo.h"
+#include "led_show.h"
 #include "cmsis_os.h"
 
 static bool rc_connected;
@@ -65,9 +67,28 @@ static void rc_stop_all(void)
     (void)Lift_Stop();
 }
 
+/* AUTO_RUN / MANUAL_FOLLOW 退出：立即清目标并刹车，未开始的自动/操控请求作废。
+   已经在执行的单个舵机阻塞动作无法撤销，随后不会再发布自动动作。 */
+static void rc_exit_tracking(void)
+{
+    rc_clear_chassis_cmd();
+    taskENTER_CRITICAL();
+    arm_force_fold_request = false;
+    arm_place_request = false;
+    arm_toggle_gantry_request = false;
+    arm_toggle_clamp_request = false;
+    motion = None;
+    finish_locked = 0u;
+    model = Chassis_Control;
+    system = Active;
+    (void)Mission_RequestExit(HAL_GetTick());
+    taskEXIT_CRITICAL();
+    Motor_Brake();
+}
+
 /* 解包摇杆帧 DATA（8 字节 = 4 个 int16 LE）。
    任一轴越界 → 整帧作废（防止错位半帧被当成有效数据）。*/
-static bool rc_unpack_stick(RC_Stick *stick)
+static bool rc_unpack_stick(RC_Stick *stick, uint32_t received_ms)
 {
     const uint8_t *d = rc_snap + 4;
 
@@ -78,10 +99,13 @@ static bool rc_unpack_stick(RC_Stick *stick)
 
     if (!rc_axis_valid(ax) || !rc_axis_valid(ay) ||
         !rc_axis_valid(aw) || !rc_axis_valid(as)) {
+        rc_diag.bad_axes++;
         return false;
     }
 
-    last_stick_ok_ms = HAL_GetTick();
+    last_stick_ok_ms = received_ms;
+    rc_diag.last_stick_ms = received_ms;
+    rc_diag.sticks++;
     stick_timed_out  = false;
 
     *stick = (RC_Stick){ax, ay, aw, as};
@@ -94,37 +118,58 @@ void Remote_Control_Start(void)
     last_frame_ms = 0u;
     previous_keys    = 0u;
     last_stick_ok_ms = 0u;
-    stick_timed_out  = false;
+    stick_timed_out  = true;
 
+    Mission_Reset(HAL_GetTick());
+    /* WDT 只复位 MCU，相机可能还停在上一轮 LIGHT/READY；显式要求新 epoch。 */
+    USART_Vision_RequestResync();
     model      = Chassis_Control;
     system     = Active;
 
     USART_User_Start();      /* 启动 UART5 单字节中断接收 */
 }
 
+static void rc_record_timeout(void)
+{
+    taskENTER_CRITICAL();
+    uint32_t now = HAL_GetTick();
+    rc_diag.timeout_ms = now;
+    rc_diag.byte_age_ms = now - rc_diag.last_byte_ms;
+    rc_diag.stick_age_ms = now - rc_diag.last_stick_ms;
+    taskEXIT_CRITICAL();
+}
+
 void RC_Judge(void)
 {
+    static uint32_t last_run;
     uint32_t now = HAL_GetTick();
+    uint32_t gap = now - last_run;
+    if (last_run && gap > rc_diag.rx_max_gap_ms) rc_diag.rx_max_gap_ms = gap;
+    last_run = now;
 
+    const bool manual_allowed = Mission_ManualControlAllowed();
     if (rc_connected &&
         (uint32_t)(now - last_frame_ms) >= RC_LINK_TIMEOUT_MS) {
 
+        rc_diag.link_timeouts++;
+        rc_record_timeout();
         rc_connected = false;
-        previous_keys    = 0u;
+        /* 保留最后观测到的按键电平：按住不放跨丢线也不能伪装成新按下沿。 */
         last_stick_ok_ms = 0u;
         stick_timed_out  = true;
 
-        rc_stop_all();
+        if (manual_allowed) rc_stop_all();
     }
 
     /* 心跳仍在也要独立检查摇杆超时。 */
     if (rc_connected &&
         !stick_timed_out &&
-        last_stick_ok_ms != 0u &&
         (uint32_t)(now - last_stick_ok_ms) >= RC_LINK_TIMEOUT_MS) {
 
+        rc_diag.stick_timeouts++;
+        rc_record_timeout();
         stick_timed_out = true;
-        if (model == Chassis_Control || model == Arm_Control) {
+        if (manual_allowed && (model == Chassis_Control || model == Arm_Control)) {
             rc_stop_all();
         }
     }
@@ -134,11 +179,18 @@ void RC_Judge(void)
     /* 在临界区内取走整帧，避免被中断覆盖。 */
     uint8_t n;
     taskENTER_CRITICAL();
+    uint32_t received_ms = RC_frame_ms;
     n = RC_len;
     if (n > (uint8_t)RC_FRAME_MAX) n = (uint8_t)RC_FRAME_MAX;
     memcpy(rc_snap, (const void *)RC_message, n);
     RC_ready = 0u;
     taskEXIT_CRITICAL();
+
+    /* 自检或任务被延迟后，过期的动作不再执行，也不刷新保活。 */
+    if ((uint32_t)(HAL_GetTick() - received_ms) >= RC_LINK_TIMEOUT_MS) {
+        rc_diag.stale++;
+        return;
+    }
 
     uint8_t cmd = rc_snap[3];
     uint8_t len = rc_snap[2];
@@ -152,14 +204,16 @@ void RC_Judge(void)
     switch (cmd) {
         case RC_CMD_STICK: {
             RC_Stick stick;
-            if (!rc_unpack_stick(&stick)) return;
-            if (model == Chassis_Control) {
+            if (!rc_unpack_stick(&stick, received_ms)) return;
+            if (Mission_ManualControlAllowed() && model == Chassis_Control) {
                 RC_chassis(&stick);
-            } else if (model == Arm_Control) {
+            } else if (Mission_ManualControlAllowed() && model == Arm_Control) {
                 Arm_Gantry(stick.x);
                 Arm_Clamp(stick.w);
                 Arm_Lift(stick.s);
             }
+            /* 摇杆帧 DATA[8] 也携带实时按键掩码，20 Hz 连发更抗丢包；两路共用边沿检测。 */
+            RC_Key(rc_snap[12]);
             break;
         }
         case RC_CMD_KEY:
@@ -170,7 +224,7 @@ void RC_Judge(void)
         default:
             return;
     }
-    last_frame_ms = now;
+    last_frame_ms = received_ms;
     rc_connected = true;
     if (cmd == RC_CMD_KEY) RC_Key(rc_snap[4]);
 }
@@ -178,31 +232,111 @@ void RC_Judge(void)
 static void RC_Key(uint8_t keys)
 {
     /* 只有"新按下"才触发，按住不放不重复触发 */
-    uint8_t pressed = (uint8_t)(keys & (uint8_t)~previous_keys);
-    previous_keys = keys;
+    uint8_t pressed = Mission_KeyEdges(keys, &previous_keys);
     if (pressed == 0u) return;
+
+    /* K2/VR2：右摇杆按压只切 RGB 输出；任何使命/遥控/机械臂/循迹状态都可使用。 */
+    if (pressed & RC_KEY_RGB_TOGGLE) LedShow_Toggle();
 
     /* K3 蓝方、K8 红方。循迹中任一键只退出，避免在路口临时换边。 */
     const uint8_t track_keys = RC_KEY_TRACK_BLUE | RC_KEY_TRACK_RED;
     if (pressed & track_keys) {
-        Model_t prev = model;
-        if (prev != Gray_Scale && (keys & track_keys) == track_keys) return;
-        rc_clear_chassis_cmd();
-        if (prev == Arm_Control) {
-            (void)Lift_Stop();
+        uint32_t now = HAL_GetTick();
+        MissionState_t state = mission_state;
+
+        /* 自动/简单循迹进行中：任一循迹键的新按下沿只负责退出。 */
+        if (state == MISSION_AUTO_RUN || state == MISSION_MANUAL_FOLLOW) {
+            rc_exit_tracking();
+            return;
         }
-        if (prev == Gray_Scale) {
-            motion            = None;
-            finish_locked     = 0u;
-            model             = Chassis_Control;
-        } else {
-            track_field = (pressed & RC_KEY_TRACK_RED) ? FIELD_RED : FIELD_BLUE;
-            arm_force_fold_request = 1;   /* 先发布收臂请求，再允许底盘进入循迹 */
-            model                  = Gray_Scale;
+
+        if (state == MISSION_STANDBY || state == MISSION_AUTO_DONE) {
+            /* 两键同时按仍按原逻辑忽略。 */
+            if ((keys & track_keys) == track_keys) return;
+
+            if (!auto_used && state == MISSION_STANDBY) {
+                if (!USART_Vision_ReadyFresh(now)) {
+                    USART_Vision_NoteReadyReject(now);
+                    return;
+                }
+                uint8_t route = USART_Vision_TrySelectRoute(now);
+                if (route == 0u) return;   /* 未满/过期/无多数：不改模型、不收臂、不发 S、不消耗 */
+
+                uint8_t field = (pressed & RC_KEY_TRACK_RED) ? (uint8_t)FIELD_RED
+                                                               : (uint8_t)FIELD_BLUE;
+                Model_t prev = model;
+                rc_clear_chassis_cmd();
+                if (prev == Arm_Control) (void)Lift_Stop();
+                taskENTER_CRITICAL();
+                arm_force_fold_request = false;   /* 握手确认后才允许收臂 */
+                arm_toggle_gantry_request = false;
+                arm_toggle_clamp_request = false;
+                arm_place_request = false;
+                if (Mission_BeginStart(route, field, now)) {
+                    track_field = (field == (uint8_t)FIELD_RED) ? FIELD_RED : FIELD_BLUE;
+                    model = Chassis_Control;
+                    system = Active;
+                } else {
+                    USART_Vision_ResetState();
+                }
+                taskEXIT_CRITICAL();
+                return;
+            }
+
+            if (auto_used) {
+                Model_t prev = model;
+                rc_clear_chassis_cmd();
+                if (prev == Arm_Control) (void)Lift_Stop();
+                taskENTER_CRITICAL();
+                arm_toggle_gantry_request = false;
+                arm_toggle_clamp_request = false;
+                arm_place_request = false;
+                if (Mission_EnterManualFollow(now)) {
+                    arm_force_fold_request = true;   /* 每次进入都重新请求放倒，底盘等回执/不忙/已放倒 */
+                    model = Gray_Scale;
+                    motion = None;
+                    finish_locked = 0u;
+                    system = Active;
+                }
+                taskEXIT_CRITICAL();
+                return;
+            }
         }
-        system = Active;
+        /* INIT：电控自身已初始化但视觉没有就绪时，人工按循迹进无视觉的直线保底。
+           视觉已经就绪的那一瞬不走保底，让下一次循环先正常进 STANDBY；
+           STARTING 或自身/舵机尚未初始化完成时仍只跟踪按键，不产生动作。 */
+        if (state == MISSION_INIT && mission_self_ready &&
+            !USART_Vision_ReadyFresh(now)) {
+            if ((keys & track_keys) == track_keys) return;   /* 两键同时按忽略 */
+            uint8_t field = (pressed & RC_KEY_TRACK_RED) ? (uint8_t)FIELD_RED
+                                                           : (uint8_t)FIELD_BLUE;
+            Model_t prev = model;
+            rc_clear_chassis_cmd();
+            /* 视觉未就绪时也可先用手动机械臂夹方块；切入保底自动前必须停止升降电机。 */
+            if (prev == Arm_Control) (void)Lift_Stop();
+            taskENTER_CRITICAL();
+            arm_toggle_gantry_request = false;
+            arm_toggle_clamp_request = false;
+            arm_place_request = false;
+            if (Mission_EnterVisionFallback(field, now)) {
+                /* 纯灰度自动，默认二道 'w'；不点亮初始化绿灯、不打开视觉灯色接收。 */
+                vision_route = 'w';
+                track_field = (field == (uint8_t)FIELD_RED) ? FIELD_RED : FIELD_BLUE;
+                arm_force_fold_request = true;
+                motion = None;
+                finish_locked = 0u;
+                model = Gray_Scale;
+                system = Active;
+            }
+            taskEXIT_CRITICAL();
+            return;
+        }
+        /* INIT（自身未就绪或视觉刚就绪）/ STARTING：仅跟踪 previous_keys，不产生动作。 */
         return;
     }
+
+    /* 其余键只在初始化完成后的普通待命/终点完成后可用。 */
+    if (!Mission_ManualControlAllowed()) return;
 
     /* 机械臂模式下底盘保持静止。 */
     if (pressed & RC_KEY_ARM) {
@@ -212,10 +346,6 @@ static void RC_Key(uint8_t keys)
             (void)Lift_Stop();
             model = Chassis_Control;
         } else {
-            if (prev == Gray_Scale) {
-                motion            = None;
-                finish_locked     = 0u;
-            }
             model = Arm_Control;
         }
         system = Active;

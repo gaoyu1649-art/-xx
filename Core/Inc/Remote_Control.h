@@ -29,6 +29,7 @@
 #define RC_KEY_GANTRY      (1u << 2)   /* K5：龙门 收起(2500) ⇄ 放开(1500) */
 #define RC_KEY_ARM         (1u << 3)   /* bit3：机械臂模式 ⇄ 遥控 */
 #define RC_KEY_TRACK_RED   (1u << 4)   /* K8：红方循迹 */
+#define RC_KEY_RGB_TOGGLE  (1u << 6)   /* K2/VR2：右摇杆按压，RGB 灯带 开 ⇄ 关 */
 
 #define RC_LINK_TIMEOUT_MS  350u     /* 无有效帧超过该时间 → 判丢线 */
 
