@@ -155,6 +155,7 @@ void RC_Judge(void)
         case RC_CMD_STICK: {
             RC_Stick stick;
             if (!rc_unpack_stick(&stick)) return;
+            if (vision_stage == VISION_STARTING) break;   /* 视觉握手期间不接受手动摇杆 */
             if (model == Chassis_Control) {
                 RC_chassis(&stick);
             } else if (model == Arm_Control) {
@@ -183,6 +184,7 @@ static void RC_Key(uint8_t keys)
     uint8_t pressed = (uint8_t)(keys & (uint8_t)~previous_keys);
     previous_keys = keys;
     if (pressed == 0u) return;
+    if (vision_stage == VISION_STARTING) return;   /* 握手期间只跟踪按键沿，不执行动作 */
 
     /* K2/VR2 右摇杆按压：只切换灯带开/关，不影响任何控制 */
     if (pressed & RC_KEY_RGB_TOGGLE) {

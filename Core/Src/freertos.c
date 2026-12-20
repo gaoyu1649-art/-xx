@@ -305,7 +305,7 @@ void Chassis_control(void *argument)
         taskEXIT_CRITICAL();
       }
 
-      if (model == Chassis_Control) {
+      if (model == Chassis_Control && vision_stage != VISION_STARTING) {
         /* ---- 遥控底盘 200Hz 航向保持角度环（解决麦轮左右平移偏航）---- */
         if (prev_model != Chassis_Control) {
           rc_yaw_locked    = 0u;
@@ -365,10 +365,13 @@ void Chassis_control(void *argument)
         for (unsigned i = 0; i < 4; i++) target_rpm[i] = rpm[i];
         taskEXIT_CRITICAL();
       } else {
-        /* Arm_Control：复位遥控角度环状态 */
+        /* Arm_Control 或视觉握手 STARTING：复位角度环，底盘目标清零（PID 任务会刹车） */
         rc_yaw_locked    = 0u;
         rc_yaw_settle    = 0u;
         PID_reset(&pid_yaw);
+        taskENTER_CRITICAL();
+        for (unsigned i = 0; i < 4; i++) target_rpm[i] = 0.0f;
+        taskEXIT_CRITICAL();
       }
 
       prev_model = model;
